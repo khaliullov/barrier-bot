@@ -38,12 +38,25 @@ func main() {
 	cfg := cfgManager.Config()
 
 	// 2. Initialize SIP Client
-	sipClient, err := sip.NewClient(cfg.SIP.Host, cfg.SIP.OutboundProxy, cfg.SIP.Port, cfg.SIP.User, cfg.SIP.Password, cfg.Debug)
+	autoReg, regInterval, err := cfg.SIP.RegisterInterval.Parse()
+	if err != nil {
+		log.Fatalf("Invalid SIP config: %v", err)
+	}
+	sipClient, err := sip.NewClient(sip.Options{
+		Host:             cfg.SIP.Host,
+		OutboundProxy:    cfg.SIP.OutboundProxy,
+		Port:             cfg.SIP.Port,
+		User:             cfg.SIP.User,
+		Password:         cfg.SIP.Password,
+		UserAgent:        cfg.SIP.UserAgent,
+		AutoRegister:     autoReg,
+		RegisterInterval: regInterval,
+		Debug:            cfg.Debug,
+	})
 	if err != nil {
 		log.Fatalf("Failed to initialize SIP client: %v", err)
 	}
 	defer sipClient.Close()
-	sipClient.Start()
 
 	// Perform initial registration to detect NAT and verify credentials
 	ctxReg, cancelReg := context.WithTimeout(context.Background(), 10*time.Second)
@@ -53,6 +66,8 @@ func main() {
 		log.Println("SIP registration successful")
 	}
 	cancelReg()
+
+	sipClient.Start()
 
 	// 3. Initialize Storage/Store
 	store := storage.NewStore(cfgManager)

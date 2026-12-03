@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,17 +16,39 @@ import (
 	"github.com/ghettovoice/gosip/sip"
 )
 
-type Client struct {
-	ua            gosip.Server
-	host          string // Domain/Realm (e.g., multifon.ru)
-	outboundProxy string // Registrar (e.g., sbc.megafon.ru)
-	port          int
-	user          string
-	password      string
+const (
+	DefaultUserAgent        = "eMotion_Android/9_OS_4.1.6 (belle-sip/1.6.3)"
+	DefaultRegisterInterval = 120 * time.Second
+)
 
-	publicIP   string
-	publicPort int
-	mu         sync.RWMutex
+type Options struct {
+	Host             string
+	OutboundProxy    string
+	Port             int
+	User             string
+	Password         string
+	UserAgent        string
+	AutoRegister     bool
+	RegisterInterval time.Duration
+	Debug            bool
+}
+
+type Client struct {
+	ua               gosip.Server
+	host             string // Domain/Realm (e.g., multifon.ru)
+	outboundProxy    string // Registrar (e.g., sbc.megafon.ru)
+	port             int
+	user             string
+	password         string
+	userAgent        string
+	autoRegister     bool
+	registerInterval time.Duration
+
+	publicIP         string
+	publicPort       int
+	serverExpires    uint32
+	hasServerExpires bool
+	mu               sync.RWMutex
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -40,13 +63,24 @@ type Client struct {
 	lastNonce string
 }
 
-func NewClient(host, outboundProxy string, port int, user, password string, debug bool) (*Client, error) {
+func NewClient(opts Options) (*Client, error) {
 	logger := log.NewDefaultLogrusLogger()
-	if !debug {
+	if !opts.Debug {
 		logger.SetLevel(uint32(log.ErrorLevel))
 	}
+
+	userAgent := strings.TrimSpace(opts.UserAgent)
+	if userAgent == "" {
+		userAgent = DefaultUserAgent
+	}
+
+	regInterval := opts.RegisterInterval
+	if !opts.AutoRegister && regInterval <= 0 {
+		regInterval = DefaultRegisterInterval
+	}
+
 	ua := gosip.NewServer(gosip.ServerConfig{
-		UserAgent: "Asterisk PBX",
+		UserAgent: userAgent,
 	}, nil, nil, logger)
 
 	if err := ua.Listen("udp", "0.0.0.0:5060"); err != nil {
@@ -61,15 +95,18 @@ func NewClient(host, outboundProxy string, port int, user, password string, debu
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{
-		ua:            ua,
-		host:          host,
-		outboundProxy: outboundProxy,
-		port:          port,
-		user:          user,
-		password:      password,
-		ctx:           ctx,
-		cancel:        cancel,
-		debug:         debug,
+		ua:               ua,
+		host:             opts.Host,
+		outboundProxy:    opts.OutboundProxy,
+		port:             opts.Port,
+		user:             opts.User,
+		password:         opts.Password,
+		userAgent:        userAgent,
+		autoRegister:     opts.AutoRegister,
+		registerInterval: regInterval,
+		ctx:              ctx,
+		cancel:           cancel,
+		debug:            opts.Debug,
 	}
 
 	return c, nil
@@ -77,12 +114,20 @@ func NewClient(host, outboundProxy string, port int, user, password string, debu
 
 func (c *Client) Start() {
 	go func() {
-		// Use exponential backoff for registration attempts
-		// Default interval increased to 240s per requirement to reduce SBC load
-		delay := 120 * time.Second
+		delay := c.currentRegisterDelay()
+		if c.autoRegister {
+			fmt.Printf("[SIP] Periodic registration started (mode=auto, next in %v, user-agent=%q)\n", delay, c.userAgent)
+		} else {
+			fmt.Printf("[SIP] Periodic registration started (mode=fixed, interval=%v, user-agent=%q)\n", delay, c.userAgent)
+		}
+
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+
+		consecutiveFailures := 0
 		for {
 			select {
-			case <-time.After(delay):
+			case <-timer.C:
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				if err := c.Register(ctx); err != nil {
 					fmt.Printf("Periodic registration failed: %v\n", err)
@@ -91,17 +136,23 @@ func (c *Client) Start() {
 					}
 
 					// RFC-compliant backoff: double the delay on failure to avoid flooding SBC during IP bans
-					delay *= 2
+					if consecutiveFailures == 0 && delay > DefaultRegisterInterval {
+						delay = DefaultRegisterInterval
+					} else {
+						delay *= 2
+					}
+					consecutiveFailures++
 					if delay > 30*time.Minute {
 						delay = 30 * time.Minute
 					}
 					fmt.Printf("Retrying registration in %v to recover from potential temporary ban\n", delay)
 				} else {
-					fmt.Println("Periodic registration successful")
-					// Reset delay to standard 240s on success
-					delay = 120 * time.Second
+					consecutiveFailures = 0
+					delay = c.currentRegisterDelay()
+					fmt.Printf("Periodic registration successful (next in %v)\n", delay)
 				}
 				cancel()
+				timer.Reset(delay)
 			case <-c.ctx.Done():
 				return
 			}
@@ -123,10 +174,49 @@ func (c *Client) Register(ctx context.Context) error {
 	domainUri.SetHost(c.host)
 
 	req := c.createBaseRequest(sip.REGISTER, userUri, userUri, domainUri)
-	expires := sip.Expires(180)
+	expires := sip.Expires(c.requestedExpiresSeconds())
 	req.AppendHeader(&expires)
 
 	return c.doRequestWithAuth(ctx, req)
+}
+
+func (c *Client) requestedExpiresSeconds() uint32 {
+	if c.autoRegister {
+		return 3600
+	}
+	reqExp := uint32(c.registerInterval.Seconds()) + 60
+	if reqExp < 180 {
+		reqExp = 180
+	}
+	return reqExp
+}
+
+func (c *Client) currentRegisterDelay() time.Duration {
+	if !c.autoRegister {
+		return c.registerInterval
+	}
+	c.mu.RLock()
+	exp := c.serverExpires
+	hasExp := c.hasServerExpires
+	c.mu.RUnlock()
+	return computeAutoRegisterDelay(exp, hasExp)
+}
+
+func computeAutoRegisterDelay(serverExpires uint32, hasExpires bool) time.Duration {
+	if !hasExpires || serverExpires == 0 {
+		return DefaultRegisterInterval
+	}
+	if serverExpires > 35 {
+		return time.Duration(serverExpires-20) * time.Second
+	}
+	if serverExpires > 20 {
+		return time.Duration(serverExpires-15) * time.Second
+	}
+	half := time.Duration(serverExpires/2) * time.Second
+	if half < 5*time.Second {
+		return 5 * time.Second
+	}
+	return half
 }
 
 func (c *Client) OpenBarrier(ctx context.Context, phoneNumber string) error {
@@ -370,6 +460,9 @@ func (c *Client) doRequestWithAuth(ctx context.Context, req sip.Request) error {
 finalized:
 	if response.StatusCode() == 200 {
 		c.updateNAT(response)
+		if req.Method() == sip.REGISTER {
+			c.updateRegistrationExpires(response)
+		}
 		return nil
 	}
 	return fmt.Errorf("request failed: %d %s", response.StatusCode(), response.Reason())
@@ -382,7 +475,7 @@ func (c *Client) createBaseRequest(method sip.RequestMethod, fromUri, toUri, rec
 	}
 	callID := sip.CallID(callIDStr)
 
-	uaHeader := sip.UserAgentHeader("Asterisk PBX")
+	uaHeader := sip.UserAgentHeader(c.userAgent)
 	maxForwards := sip.MaxForwards(70)
 
 	req := sip.NewRequest(
@@ -427,6 +520,73 @@ func (c *Client) updateNAT(res sip.Response) {
 			fmt.Sscanf(rp.String(), "%d", &c.publicPort)
 		}
 	}
+}
+
+func (c *Client) updateRegistrationExpires(res sip.Response) {
+	expires, ok := extractResponseExpires(res, c.user)
+	c.mu.Lock()
+	c.serverExpires = expires
+	c.hasServerExpires = ok
+	c.mu.Unlock()
+
+	if ok {
+		fmt.Printf("[SIP] Registration 200 OK: server Expires=%ds\n", expires)
+	} else {
+		fmt.Println("[SIP] Registration 200 OK: server Expires header not present")
+	}
+}
+
+func extractResponseExpires(res sip.Response, localUser string) (uint32, bool) {
+	var fallbackContactExp uint32
+	hasFallbackContact := false
+
+	for _, h := range res.GetHeaders("Contact") {
+		ch, ok := h.(*sip.ContactHeader)
+		if !ok || ch == nil {
+			continue
+		}
+		expVal, found := contactExpires(ch)
+		if !found {
+			continue
+		}
+		if ch.Address != nil && ch.Address.User() != nil && ch.Address.User().String() == localUser {
+			return expVal, true
+		}
+		if !hasFallbackContact {
+			fallbackContactExp = expVal
+			hasFallbackContact = true
+		}
+	}
+
+	if hasFallbackContact {
+		return fallbackContactExp, true
+	}
+
+	for _, h := range res.GetHeaders("Expires") {
+		if exp, ok := h.(*sip.Expires); ok && exp != nil {
+			return uint32(*exp), true
+		}
+	}
+
+	return 0, false
+}
+
+func contactExpires(ch *sip.ContactHeader) (uint32, bool) {
+	if ch.Params != nil {
+		if val, ok := ch.Params.Get("expires"); ok {
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(val.String()), 10, 32); err == nil {
+				return uint32(parsed), true
+			}
+		}
+	}
+	if ch.Address != nil && ch.Address.UriParams() != nil {
+		if val, ok := ch.Address.UriParams().Get("expires"); ok {
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(val.String()), 10, 32); err == nil {
+				return uint32(parsed), true
+			}
+		}
+	}
+	return 0, false
 }
 
 func (c *Client) buildAuthHeader(res sip.Response, method, uri string) sip.Header {

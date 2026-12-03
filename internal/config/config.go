@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,12 +37,59 @@ const (
 	StatusError   BarrierStatus = "ERROR"
 )
 
+// RegisterInterval represents SIP periodic re-registration interval.
+// Supported TOML values: "auto", integer seconds (e.g. 120), or duration string (e.g. "120s", "2m").
+type RegisterInterval string
+
+func (r *RegisterInterval) UnmarshalTOML(v interface{}) error {
+	switch val := v.(type) {
+	case string:
+		*r = RegisterInterval(strings.TrimSpace(val))
+		return nil
+	case int64:
+		*r = RegisterInterval(strconv.FormatInt(val, 10))
+		return nil
+	case float64:
+		*r = RegisterInterval(strconv.Itoa(int(val)))
+		return nil
+	default:
+		return fmt.Errorf("invalid register_interval type %T (expected \"auto\" or seconds)", v)
+	}
+}
+
+// Parse resolves RegisterInterval into either auto mode or a fixed duration.
+// An empty value defaults to fixed 120s.
+func (r RegisterInterval) Parse() (auto bool, interval time.Duration, err error) {
+	s := strings.TrimSpace(string(r))
+	if s == "" {
+		return false, 120 * time.Second, nil
+	}
+	if strings.EqualFold(s, "auto") {
+		return true, 0, nil
+	}
+	if sec, err := strconv.Atoi(s); err == nil {
+		if sec <= 0 {
+			return false, 0, fmt.Errorf("invalid sip.register_interval %q: must be positive", s)
+		}
+		return false, time.Duration(sec) * time.Second, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d <= 0 {
+			return false, 0, fmt.Errorf("invalid sip.register_interval %q: must be positive", s)
+		}
+		return false, d, nil
+	}
+	return false, 0, fmt.Errorf("invalid sip.register_interval %q: expected \"auto\", seconds, or duration", s)
+}
+
 type SIPConfig struct {
-	Host          string `toml:"host"`
-	OutboundProxy string `toml:"outbound_proxy"`
-	Port          int    `toml:"port"`
-	User          string `toml:"user"`
-	Password      string `toml:"password"`
+	Host             string           `toml:"host"`
+	OutboundProxy    string           `toml:"outbound_proxy"`
+	Port             int              `toml:"port"`
+	User             string           `toml:"user"`
+	Password         string           `toml:"password"`
+	UserAgent        string           `toml:"user_agent"`
+	RegisterInterval RegisterInterval `toml:"register_interval"`
 }
 
 type WebConfig struct {

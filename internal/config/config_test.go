@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/khaliullov/barrier-bot/internal/config"
 )
 
@@ -112,5 +113,111 @@ func TestCleanupExpiredAccesses(t *testing.T) {
 		if a.ID == "acc_expired" {
 			t.Fatalf("expired access was not cleaned up")
 		}
+	}
+}
+
+func TestSIPConfigAndExampleRoundTrip(t *testing.T) {
+	var exCfg struct {
+		SIP config.SIPConfig `toml:"sip"`
+	}
+	if _, err := toml.DecodeFile("../../config.example.toml", &exCfg); err != nil {
+		t.Fatalf("failed to load config.example.toml [sip]: %v", err)
+	}
+	if exCfg.SIP.UserAgent != "eMotion_Android/9_OS_4.1.6 (belle-sip/1.6.3)" {
+		t.Fatalf("unexpected example user_agent: %q", exCfg.SIP.UserAgent)
+	}
+	auto, _, err := exCfg.SIP.RegisterInterval.Parse()
+	if err != nil || !auto {
+		t.Fatalf("expected example register_interval to parse as auto, got auto=%v err=%v", auto, err)
+	}
+
+	tests := []struct {
+		name         string
+		toml         string
+		wantAuto     bool
+		wantInterval time.Duration
+		wantErr      bool
+	}{
+		{
+			name:         "omitted defaults to 120s",
+			toml:         "[sip]\nhost = \"multifon.ru\"\n",
+			wantAuto:     false,
+			wantInterval: 120 * time.Second,
+		},
+		{
+			name:         "auto string",
+			toml:         "[sip]\nregister_interval = \"auto\"\n",
+			wantAuto:     true,
+			wantInterval: 0,
+		},
+		{
+			name:         "integer seconds",
+			toml:         "[sip]\nregister_interval = 180\n",
+			wantAuto:     false,
+			wantInterval: 180 * time.Second,
+		},
+		{
+			name:         "duration string",
+			toml:         "[sip]\nregister_interval = \"3m\"\n",
+			wantAuto:     false,
+			wantInterval: 3 * time.Minute,
+		},
+		{
+			name:    "invalid value",
+			toml:    "[sip]\nregister_interval = \"never\"\n",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpFile, err := os.CreateTemp("", "config_sip_*.toml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(tmpFile.Name())
+
+			if err := os.WriteFile(tmpFile.Name(), []byte(tc.toml), 0644); err != nil {
+				t.Fatal(err)
+			}
+			tmpFile.Close()
+
+			mgr, err := config.NewManager(tmpFile.Name())
+			if err != nil {
+				t.Fatalf("NewManager failed: %v", err)
+			}
+
+			auto, interval, err := mgr.Config().SIP.RegisterInterval.Parse()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected parse error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected parse error: %v", err)
+			}
+			if auto != tc.wantAuto || interval != tc.wantInterval {
+				t.Fatalf("got auto=%v interval=%v, want auto=%v interval=%v", auto, interval, tc.wantAuto, tc.wantInterval)
+			}
+
+			// Verify round-trip save & reload preserves SIP fields
+			if err := mgr.Update(func(c *config.Config) {
+				c.SIP.UserAgent = "CustomUA/1.0"
+			}); err != nil {
+				t.Fatalf("Update failed: %v", err)
+			}
+			mgr2, err := config.NewManager(tmpFile.Name())
+			if err != nil {
+				t.Fatalf("Reload failed: %v", err)
+			}
+			if mgr2.Config().SIP.UserAgent != "CustomUA/1.0" {
+				t.Fatalf("UserAgent not preserved: %q", mgr2.Config().SIP.UserAgent)
+			}
+			auto2, interval2, err := mgr2.Config().SIP.RegisterInterval.Parse()
+			if err != nil || auto2 != tc.wantAuto || interval2 != tc.wantInterval {
+				t.Fatalf("round-trip mismatch: auto=%v interval=%v err=%v", auto2, interval2, err)
+			}
+		})
 	}
 }

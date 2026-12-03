@@ -165,14 +165,8 @@ func (b *Bot) OpenBarrierInternal(phone string, userID int64, source string) err
 	if err != nil {
 		log.Printf("BARRIER_OPEN_ERROR user_id=%d source=%s barrier=%s error=%q", userID, source, phone, err.Error())
 
-		// Notify Master Admin about specific server errors (500)
-		if strings.Contains(err.Error(), "500") {
-			cfg := b.store.GetConfig()
-			if cfg.MasterAdminID != 0 {
-				adminMsg := tgbotapi.NewMessage(cfg.MasterAdminID, fmt.Sprintf("🚨 Сбой SIP (500 Error) при открытии шлагбаума %s пользователем %s", phone, source))
-				b.api.Send(adminMsg)
-			}
-		}
+		// Notify Master Admin about any barrier opening error (403, 500, timeout, etc.)
+		b.notifyMasterAdminBarrierError(phone, userID, source, err)
 
 		b.barrierStatuses.Store(phone, config.StatusError)
 		b.barrierLogs.Store(phone, fmt.Sprintf("❌ Ошибка: %v", err))
@@ -212,6 +206,39 @@ func (b *Bot) OpenBarrierInternal(phone string, userID int64, source string) err
 	}()
 
 	return err
+}
+
+func (b *Bot) notifyMasterAdminBarrierError(phone string, userID int64, source string, openErr error) {
+	if b.api == nil {
+		return
+	}
+	cfg := b.store.GetConfig()
+	if cfg.MasterAdminID == 0 {
+		return
+	}
+
+	barrierLabel := phone
+	for _, br := range cfg.Barriers {
+		if br.Phone == phone && br.Name != "" {
+			barrierLabel = fmt.Sprintf("%s (%s)", br.Name, phone)
+			break
+		}
+	}
+
+	userLabel := source
+	if userLabel == "" {
+		if u, ok := b.store.GetUser(userID); ok && u.FullName != "" {
+			userLabel = u.FullName
+		} else {
+			userLabel = fmt.Sprintf("ID %d", userID)
+		}
+	}
+
+	text := fmt.Sprintf("🚨 Ошибка при открытии шлагбаума %s\nПользователь: %s (ID: %d)\nОшибка: %v", barrierLabel, userLabel, userID, openErr)
+	adminMsg := tgbotapi.NewMessage(cfg.MasterAdminID, text)
+	if _, sendErr := b.api.Send(adminMsg); sendErr != nil {
+		log.Printf("Failed to notify master admin %d about barrier error: %v", cfg.MasterAdminID, sendErr)
+	}
 }
 
 func (b *Bot) Run(ctx context.Context) {
