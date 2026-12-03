@@ -127,39 +127,51 @@ func TestSIPConfigAndExampleRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected example user_agent: %q", exCfg.SIP.UserAgent)
 	}
 	auto, _, err := exCfg.SIP.RegisterInterval.Parse()
-	if err != nil || !auto {
-		t.Fatalf("expected example register_interval to parse as auto, got auto=%v err=%v", auto, err)
+	if err != nil || auto != config.RegisterModeAuto {
+		t.Fatalf("expected example register_interval to parse as auto, got mode=%v err=%v", auto, err)
 	}
 
 	tests := []struct {
 		name         string
 		toml         string
-		wantAuto     bool
+		wantMode     config.RegisterMode
 		wantInterval time.Duration
 		wantErr      bool
 	}{
 		{
 			name:         "omitted defaults to 120s",
 			toml:         "[sip]\nhost = \"multifon.ru\"\n",
-			wantAuto:     false,
+			wantMode:     config.RegisterModeFixed,
 			wantInterval: 120 * time.Second,
 		},
 		{
 			name:         "auto string",
 			toml:         "[sip]\nregister_interval = \"auto\"\n",
-			wantAuto:     true,
+			wantMode:     config.RegisterModeAuto,
+			wantInterval: 0,
+		},
+		{
+			name:         "asis string",
+			toml:         "[sip]\nregister_interval = \"asis\"\n",
+			wantMode:     config.RegisterModeAsIs,
+			wantInterval: 0,
+		},
+		{
+			name:         "as-is string",
+			toml:         "[sip]\nregister_interval = \"as-is\"\n",
+			wantMode:     config.RegisterModeAsIs,
 			wantInterval: 0,
 		},
 		{
 			name:         "integer seconds",
 			toml:         "[sip]\nregister_interval = 180\n",
-			wantAuto:     false,
+			wantMode:     config.RegisterModeFixed,
 			wantInterval: 180 * time.Second,
 		},
 		{
 			name:         "duration string",
 			toml:         "[sip]\nregister_interval = \"3m\"\n",
-			wantAuto:     false,
+			wantMode:     config.RegisterModeFixed,
 			wantInterval: 3 * time.Minute,
 		},
 		{
@@ -187,7 +199,7 @@ func TestSIPConfigAndExampleRoundTrip(t *testing.T) {
 				t.Fatalf("NewManager failed: %v", err)
 			}
 
-			auto, interval, err := mgr.Config().SIP.RegisterInterval.Parse()
+			mode, interval, err := mgr.Config().SIP.RegisterInterval.Parse()
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected parse error, got nil")
@@ -197,8 +209,8 @@ func TestSIPConfigAndExampleRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected parse error: %v", err)
 			}
-			if auto != tc.wantAuto || interval != tc.wantInterval {
-				t.Fatalf("got auto=%v interval=%v, want auto=%v interval=%v", auto, interval, tc.wantAuto, tc.wantInterval)
+			if mode != tc.wantMode || interval != tc.wantInterval {
+				t.Fatalf("got mode=%v interval=%v, want mode=%v interval=%v", mode, interval, tc.wantMode, tc.wantInterval)
 			}
 
 			// Verify round-trip save & reload preserves SIP fields
@@ -214,9 +226,9 @@ func TestSIPConfigAndExampleRoundTrip(t *testing.T) {
 			if mgr2.Config().SIP.UserAgent != "CustomUA/1.0" {
 				t.Fatalf("UserAgent not preserved: %q", mgr2.Config().SIP.UserAgent)
 			}
-			auto2, interval2, err := mgr2.Config().SIP.RegisterInterval.Parse()
-			if err != nil || auto2 != tc.wantAuto || interval2 != tc.wantInterval {
-				t.Fatalf("round-trip mismatch: auto=%v interval=%v err=%v", auto2, interval2, err)
+			mode2, interval2, err := mgr2.Config().SIP.RegisterInterval.Parse()
+			if err != nil || mode2 != tc.wantMode || interval2 != tc.wantInterval {
+				t.Fatalf("round-trip mismatch: mode=%v interval=%v err=%v", mode2, interval2, err)
 			}
 		})
 	}

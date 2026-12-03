@@ -101,6 +101,29 @@ func TestComputeAutoRegisterDelay(t *testing.T) {
 	}
 }
 
+func TestComputeAsIsRegisterDelay(t *testing.T) {
+	tests := []struct {
+		exp  uint32
+		has  bool
+		want time.Duration
+	}{
+		{180, true, 180 * time.Second},
+		{160, true, 160 * time.Second},
+		{100, true, 100 * time.Second},
+		{70, true, 70 * time.Second},
+		{60, true, 60 * time.Second},
+		{0, true, DefaultRegisterInterval},
+		{0, false, DefaultRegisterInterval},
+	}
+
+	for _, tc := range tests {
+		got := computeAsIsRegisterDelay(tc.exp, tc.has)
+		if got != tc.want {
+			t.Errorf("computeAsIsRegisterDelay(%d, %v) = %v, want %v", tc.exp, tc.has, got, tc.want)
+		}
+	}
+}
+
 func TestCreateBaseRequestUserAgentAndRequestedExpires(t *testing.T) {
 	c := &Client{
 		host:             "multifon.ru",
@@ -108,7 +131,7 @@ func TestCreateBaseRequestUserAgentAndRequestedExpires(t *testing.T) {
 		port:             5060,
 		user:             "79261234567",
 		userAgent:        DefaultUserAgent,
-		autoRegister:     true,
+		registerMode:     RegisterModeAuto,
 		registerInterval: DefaultRegisterInterval,
 	}
 
@@ -125,8 +148,18 @@ func TestCreateBaseRequestUserAgentAndRequestedExpires(t *testing.T) {
 		t.Fatalf("expected requestedExpiresSeconds=3600 in auto mode, got %d", got)
 	}
 
+	c.registerMode = RegisterModeAsIs
+	c.serverExpires = 70
+	c.hasServerExpires = true
+	if got := c.requestedExpiresSeconds(); got != 3600 {
+		t.Fatalf("expected requestedExpiresSeconds=3600 in asis mode, got %d", got)
+	}
+	if got := c.currentRegisterDelay(); got != 70*time.Second {
+		t.Fatalf("expected currentRegisterDelay=70s in asis mode, got %v", got)
+	}
+
 	c.userAgent = "CustomSIP/2.0"
-	c.autoRegister = false
+	c.registerMode = RegisterModeFixed
 	c.registerInterval = 300 * time.Second
 	req2 := c.createBaseRequest(sip.INVITE, uri, uri, uri)
 	uaHdrs2 := req2.GetHeaders("User-Agent")

@@ -21,6 +21,14 @@ const (
 	DefaultRegisterInterval = 120 * time.Second
 )
 
+type RegisterMode string
+
+const (
+	RegisterModeFixed RegisterMode = "fixed"
+	RegisterModeAuto  RegisterMode = "auto"
+	RegisterModeAsIs  RegisterMode = "asis"
+)
+
 type Options struct {
 	Host             string
 	OutboundProxy    string
@@ -28,7 +36,7 @@ type Options struct {
 	User             string
 	Password         string
 	UserAgent        string
-	AutoRegister     bool
+	RegisterMode     RegisterMode
 	RegisterInterval time.Duration
 	Debug            bool
 }
@@ -41,7 +49,7 @@ type Client struct {
 	user             string
 	password         string
 	userAgent        string
-	autoRegister     bool
+	registerMode     RegisterMode
 	registerInterval time.Duration
 
 	publicIP         string
@@ -74,8 +82,13 @@ func NewClient(opts Options) (*Client, error) {
 		userAgent = DefaultUserAgent
 	}
 
+	regMode := opts.RegisterMode
+	if regMode == "" {
+		regMode = RegisterModeFixed
+	}
+
 	regInterval := opts.RegisterInterval
-	if !opts.AutoRegister && regInterval <= 0 {
+	if regMode == RegisterModeFixed && regInterval <= 0 {
 		regInterval = DefaultRegisterInterval
 	}
 
@@ -102,7 +115,7 @@ func NewClient(opts Options) (*Client, error) {
 		user:             opts.User,
 		password:         opts.Password,
 		userAgent:        userAgent,
-		autoRegister:     opts.AutoRegister,
+		registerMode:     regMode,
 		registerInterval: regInterval,
 		ctx:              ctx,
 		cancel:           cancel,
@@ -115,11 +128,7 @@ func NewClient(opts Options) (*Client, error) {
 func (c *Client) Start() {
 	go func() {
 		delay := c.currentRegisterDelay()
-		if c.autoRegister {
-			fmt.Printf("[SIP] Periodic registration started (mode=auto, next in %v, user-agent=%q)\n", delay, c.userAgent)
-		} else {
-			fmt.Printf("[SIP] Periodic registration started (mode=fixed, interval=%v, user-agent=%q)\n", delay, c.userAgent)
-		}
+		fmt.Printf("[SIP] Periodic registration started (mode=%s, next in %v, user-agent=%q)\n", c.registerMode, delay, c.userAgent)
 
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
@@ -181,7 +190,7 @@ func (c *Client) Register(ctx context.Context) error {
 }
 
 func (c *Client) requestedExpiresSeconds() uint32 {
-	if c.autoRegister {
+	if c.registerMode == RegisterModeAuto || c.registerMode == RegisterModeAsIs {
 		return 3600
 	}
 	reqExp := uint32(c.registerInterval.Seconds()) + 60
@@ -192,14 +201,25 @@ func (c *Client) requestedExpiresSeconds() uint32 {
 }
 
 func (c *Client) currentRegisterDelay() time.Duration {
-	if !c.autoRegister {
+	if c.registerMode != RegisterModeAuto && c.registerMode != RegisterModeAsIs {
 		return c.registerInterval
 	}
 	c.mu.RLock()
 	exp := c.serverExpires
 	hasExp := c.hasServerExpires
 	c.mu.RUnlock()
+
+	if c.registerMode == RegisterModeAsIs {
+		return computeAsIsRegisterDelay(exp, hasExp)
+	}
 	return computeAutoRegisterDelay(exp, hasExp)
+}
+
+func computeAsIsRegisterDelay(serverExpires uint32, hasExpires bool) time.Duration {
+	if !hasExpires || serverExpires == 0 {
+		return DefaultRegisterInterval
+	}
+	return time.Duration(serverExpires) * time.Second
 }
 
 func computeAutoRegisterDelay(serverExpires uint32, hasExpires bool) time.Duration {

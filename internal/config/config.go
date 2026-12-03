@@ -37,8 +37,17 @@ const (
 	StatusError   BarrierStatus = "ERROR"
 )
 
+// RegisterMode defines how periodic SIP registration interval is determined.
+type RegisterMode string
+
+const (
+	RegisterModeFixed RegisterMode = "fixed"
+	RegisterModeAuto  RegisterMode = "auto"
+	RegisterModeAsIs  RegisterMode = "asis"
+)
+
 // RegisterInterval represents SIP periodic re-registration interval.
-// Supported TOML values: "auto", integer seconds (e.g. 120), or duration string (e.g. "120s", "2m").
+// Supported TOML values: "auto", "asis", integer seconds (e.g. 120), or duration string (e.g. "120s", "2m").
 type RegisterInterval string
 
 func (r *RegisterInterval) UnmarshalTOML(v interface{}) error {
@@ -53,33 +62,36 @@ func (r *RegisterInterval) UnmarshalTOML(v interface{}) error {
 		*r = RegisterInterval(strconv.Itoa(int(val)))
 		return nil
 	default:
-		return fmt.Errorf("invalid register_interval type %T (expected \"auto\" or seconds)", v)
+		return fmt.Errorf("invalid register_interval type %T (expected \"auto\", \"asis\", or seconds)", v)
 	}
 }
 
-// Parse resolves RegisterInterval into either auto mode or a fixed duration.
+// Parse resolves RegisterInterval into a RegisterMode and (for fixed mode) a duration.
 // An empty value defaults to fixed 120s.
-func (r RegisterInterval) Parse() (auto bool, interval time.Duration, err error) {
+func (r RegisterInterval) Parse() (mode RegisterMode, interval time.Duration, err error) {
 	s := strings.TrimSpace(string(r))
 	if s == "" {
-		return false, 120 * time.Second, nil
+		return RegisterModeFixed, 120 * time.Second, nil
 	}
 	if strings.EqualFold(s, "auto") {
-		return true, 0, nil
+		return RegisterModeAuto, 0, nil
+	}
+	if strings.EqualFold(s, "asis") || strings.EqualFold(s, "as-is") || strings.EqualFold(s, "as_is") {
+		return RegisterModeAsIs, 0, nil
 	}
 	if sec, err := strconv.Atoi(s); err == nil {
 		if sec <= 0 {
-			return false, 0, fmt.Errorf("invalid sip.register_interval %q: must be positive", s)
+			return "", 0, fmt.Errorf("invalid sip.register_interval %q: must be positive", s)
 		}
-		return false, time.Duration(sec) * time.Second, nil
+		return RegisterModeFixed, time.Duration(sec) * time.Second, nil
 	}
 	if d, err := time.ParseDuration(s); err == nil {
 		if d <= 0 {
-			return false, 0, fmt.Errorf("invalid sip.register_interval %q: must be positive", s)
+			return "", 0, fmt.Errorf("invalid sip.register_interval %q: must be positive", s)
 		}
-		return false, d, nil
+		return RegisterModeFixed, d, nil
 	}
-	return false, 0, fmt.Errorf("invalid sip.register_interval %q: expected \"auto\", seconds, or duration", s)
+	return "", 0, fmt.Errorf("invalid sip.register_interval %q: expected \"auto\", \"asis\", seconds, or duration", s)
 }
 
 type SIPConfig struct {

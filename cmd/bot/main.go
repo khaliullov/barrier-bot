@@ -38,7 +38,7 @@ func main() {
 	cfg := cfgManager.Config()
 
 	// 2. Initialize SIP Client
-	autoReg, regInterval, err := cfg.SIP.RegisterInterval.Parse()
+	regMode, regInterval, err := cfg.SIP.RegisterInterval.Parse()
 	if err != nil {
 		log.Fatalf("Invalid SIP config: %v", err)
 	}
@@ -49,7 +49,7 @@ func main() {
 		User:             cfg.SIP.User,
 		Password:         cfg.SIP.Password,
 		UserAgent:        cfg.SIP.UserAgent,
-		AutoRegister:     autoReg,
+		RegisterMode:     sip.RegisterMode(regMode),
 		RegisterInterval: regInterval,
 		Debug:            cfg.Debug,
 	})
