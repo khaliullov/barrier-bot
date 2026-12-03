@@ -1,6 +1,8 @@
 package sip
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -169,4 +171,96 @@ func TestCreateBaseRequestUserAgentAndRequestedExpires(t *testing.T) {
 	if got := c.requestedExpiresSeconds(); got != 360 {
 		t.Fatalf("expected requestedExpiresSeconds=360 for 300s interval, got %d", got)
 	}
+}
+
+type fakeClientTx struct {
+	responses chan sip.Response
+	errs      chan error
+	done      chan bool
+	canceled  bool
+}
+
+func (f *fakeClientTx) Origin() sip.Request        { return nil }
+func (f *fakeClientTx) Key() sip.TransactionKey    { return "test-tx" }
+func (f *fakeClientTx) String() string             { return "fakeClientTx" }
+func (f *fakeClientTx) Errors() <-chan error       { return f.errs }
+func (f *fakeClientTx) Done() <-chan bool          { return f.done }
+func (f *fakeClientTx) Responses() <-chan sip.Response { return f.responses }
+func (f *fakeClientTx) Cancel() error {
+	f.canceled = true
+	return nil
+}
+func (f *fakeClientTx) OnAck(func(sip.Request))    {}
+func (f *fakeClientTx) OnCancel(func(sip.Request)) {}
+
+func TestWaitFinalResponse(t *testing.T) {
+	trying := parseTestResponse(t, "SIP/2.0 100 Trying\r\nVia: SIP/2.0/UDP 1.2.3.4:5060;branch=z9hG4bK123\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:c@b>\r\nCall-ID: 1@b\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n")
+	ok200 := parseTestResponse(t, "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 1.2.3.4:5060;branch=z9hG4bK123\r\nFrom: <sip:a@b>;tag=1\r\nTo: <sip:c@b>;tag=2\r\nCall-ID: 1@b\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n")
+
+	t.Run("provisional then 200 OK", func(t *testing.T) {
+		tx := &fakeClientTx{
+			responses: make(chan sip.Response, 2),
+			errs:      make(chan error),
+			done:      make(chan bool),
+		}
+		tx.responses <- trying
+		tx.responses <- ok200
+
+		res, err := waitFinalResponse(context.Background(), tx, "Auth-INVITE", false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.StatusCode() != 200 {
+			t.Fatalf("expected 200, got %d", res.StatusCode())
+		}
+	})
+
+	t.Run("timeout after provisional cancels transaction", func(t *testing.T) {
+		tx := &fakeClientTx{
+			responses: make(chan sip.Response, 1),
+			errs:      make(chan error),
+			done:      make(chan bool),
+		}
+		tx.responses <- trying
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+
+		_, err := waitFinalResponse(ctx, tx, "Auth-INVITE", false)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		if !tx.canceled {
+			t.Fatalf("expected tx.Cancel() to be called on timeout")
+		}
+	})
+
+	t.Run("closed responses channel returns error without panic", func(t *testing.T) {
+		tx := &fakeClientTx{
+			responses: make(chan sip.Response),
+			errs:      make(chan error),
+			done:      make(chan bool),
+		}
+		close(tx.responses)
+
+		_, err := waitFinalResponse(context.Background(), tx, "INVITE", false)
+		if err == nil {
+			t.Fatalf("expected error on closed responses channel")
+		}
+	})
+
+	t.Run("transaction error propagates", func(t *testing.T) {
+		tx := &fakeClientTx{
+			responses: make(chan sip.Response),
+			errs:      make(chan error, 1),
+			done:      make(chan bool),
+		}
+		wantErr := errors.New("network timeout")
+		tx.errs <- wantErr
+
+		_, err := waitFinalResponse(context.Background(), tx, "INVITE", false)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected %v, got %v", wantErr, err)
+		}
+	})
 }

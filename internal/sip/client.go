@@ -250,7 +250,11 @@ func (c *Client) OpenBarrier(ctx context.Context, phoneNumber string) error {
 		regCancel()
 
 		// Small delay before retry
-		time.Sleep(1 * time.Second)
+		select {
+		case <-time.After(1 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		return c.openBarrierInternal(ctx, phoneNumber)
 	}
 	return err
@@ -315,58 +319,39 @@ func (c *Client) openBarrierInternal(ctx context.Context, phoneNumber string) er
 		return err
 	}
 
-	var response sip.Response
-	var lastReq sip.Request = req
-	// Handle provisional responses (like 100 Trying, 180 Ringing)
-	for {
-		select {
-		case res := <-tx.Responses():
-			if c.debug {
-				fmt.Printf("[SIP] Incoming response to INVITE: %d %s\n%s\n", res.StatusCode(), res.Reason(), res.String())
-			}
-			if res.StatusCode() < 200 {
-				continue // Skip provisional responses
-			}
-			if res.StatusCode() == 401 || res.StatusCode() == 407 {
-				authHeader := c.buildAuthHeader(res, string(sip.INVITE), req.Recipient().String())
-
-				newReq := req.Clone().(sip.Request)
-				newReq.AppendHeader(authHeader)
-				if cseq, ok := newReq.CSeq(); ok {
-					cseq.SeqNo++
-				}
-
-				if c.debug {
-					fmt.Printf("[SIP] Outgoing Auth-INVITE:\n%s\n", newReq.String())
-				}
-
-				lastReq = newReq
-				tx2, err := c.ua.Request(newReq)
-				if err != nil {
-					return err
-				}
-				// Handle responses for the second request
-				for {
-					res2 := <-tx2.Responses()
-					if c.debug {
-						fmt.Printf("[SIP] Incoming response to Auth-INVITE: %d %s\n%s\n", res2.StatusCode(), res2.Reason(), res2.String())
-					}
-					if res2.StatusCode() < 200 {
-						continue
-					}
-					response = res2
-					break
-				}
-			} else {
-				response = res
-			}
-			goto handled
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	res, err := waitFinalResponse(ctx, tx, "INVITE", c.debug)
+	if err != nil {
+		return err
 	}
 
-handled:
+	var response sip.Response
+	var lastReq sip.Request = req
+	if res.StatusCode() == 401 || res.StatusCode() == 407 {
+		authHeader := c.buildAuthHeader(res, string(sip.INVITE), req.Recipient().String())
+
+		newReq := req.Clone().(sip.Request)
+		newReq.AppendHeader(authHeader)
+		if cseq, ok := newReq.CSeq(); ok {
+			cseq.SeqNo++
+		}
+
+		if c.debug {
+			fmt.Printf("[SIP] Outgoing Auth-INVITE:\n%s\n", newReq.String())
+		}
+
+		lastReq = newReq
+		tx2, err := c.ua.Request(newReq)
+		if err != nil {
+			return err
+		}
+
+		response, err = waitFinalResponse(ctx, tx2, "Auth-INVITE", c.debug)
+		if err != nil {
+			return err
+		}
+	} else {
+		response = res
+	}
 
 	if response.StatusCode() != 200 {
 		return fmt.Errorf("call failed: %d %s", response.StatusCode(), response.Reason())
@@ -413,71 +398,39 @@ func (c *Client) doRequestWithAuth(ctx context.Context, req sip.Request) error {
 		return err
 	}
 
-	var response sip.Response
-	select {
-	case res := <-tx.Responses():
-		if c.debug {
-			fmt.Printf("[SIP] Incoming response to %s: %d %s\n%s\n", req.Method(), res.StatusCode(), res.Reason(), res.String())
-		}
-		if res.StatusCode() < 200 {
-			// Long-polling for final response if first was provisional
-			for {
-				select {
-				case r := <-tx.Responses():
-					if r.StatusCode() >= 200 {
-						res = r
-						goto auth_check
-					}
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		}
-
-	auth_check:
-		if res.StatusCode() == 401 || res.StatusCode() == 407 {
-			authUri := req.Recipient().String()
-			authHeader := c.buildAuthHeader(res, string(req.Method()), authUri)
-
-			newReq := req.Clone().(sip.Request)
-			newReq.AppendHeader(authHeader)
-			if cseq, ok := newReq.CSeq(); ok {
-				cseq.SeqNo++
-			}
-
-			if c.debug {
-				fmt.Printf("[SIP] Outgoing auth request (%s):\n%s\n", newReq.Method(), newReq.String())
-			}
-
-			tx2, err := c.ua.Request(newReq)
-			if err != nil {
-				return err
-			}
-
-			// Wait for final response to the auth request
-			for {
-				select {
-				case res2 := <-tx2.Responses():
-					if c.debug {
-						fmt.Printf("[SIP] Incoming auth response to %s: %d %s\n%s\n", newReq.Method(), res2.StatusCode(), res2.Reason(), res2.String())
-					}
-					if res2.StatusCode() >= 200 {
-						response = res2
-						goto finalized
-					}
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		} else {
-			response = res
-		}
-
-	case <-ctx.Done():
-		return ctx.Err()
+	res, err := waitFinalResponse(ctx, tx, string(req.Method()), c.debug)
+	if err != nil {
+		return err
 	}
 
-finalized:
+	var response sip.Response
+	if res.StatusCode() == 401 || res.StatusCode() == 407 {
+		authUri := req.Recipient().String()
+		authHeader := c.buildAuthHeader(res, string(req.Method()), authUri)
+
+		newReq := req.Clone().(sip.Request)
+		newReq.AppendHeader(authHeader)
+		if cseq, ok := newReq.CSeq(); ok {
+			cseq.SeqNo++
+		}
+
+		if c.debug {
+			fmt.Printf("[SIP] Outgoing auth request (%s):\n%s\n", newReq.Method(), newReq.String())
+		}
+
+		tx2, err := c.ua.Request(newReq)
+		if err != nil {
+			return err
+		}
+
+		response, err = waitFinalResponse(ctx, tx2, "auth "+string(newReq.Method()), c.debug)
+		if err != nil {
+			return err
+		}
+	} else {
+		response = res
+	}
+
 	if response.StatusCode() == 200 {
 		c.updateNAT(response)
 		if req.Method() == sip.REGISTER {
@@ -486,6 +439,79 @@ finalized:
 		return nil
 	}
 	return fmt.Errorf("request failed: %d %s", response.StatusCode(), response.Reason())
+}
+
+// waitFinalResponse waits for a non-provisional (>= 200) SIP response while respecting context cancellation.
+func waitFinalResponse(ctx context.Context, tx sip.ClientTransaction, label string, debug bool) (sip.Response, error) {
+	resCh := tx.Responses()
+	errCh := tx.Errors()
+	doneCh := tx.Done()
+
+	for {
+		select {
+		case res, ok := <-resCh:
+			if !ok {
+				if errCh != nil {
+					select {
+					case err, errOk := <-errCh:
+						if errOk && err != nil {
+							return nil, err
+						}
+					default:
+					}
+				}
+				return nil, fmt.Errorf("SIP transaction closed without final response (%s)", label)
+			}
+			if res == nil {
+				continue
+			}
+			if debug {
+				fmt.Printf("[SIP] Incoming response (%s): %d %s\n%s\n", label, res.StatusCode(), res.Reason(), res.String())
+			}
+			if res.StatusCode() < 200 {
+				continue
+			}
+			return res, nil
+
+		case err, ok := <-errCh:
+			if !ok {
+				errCh = nil
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+
+		case <-doneCh:
+			doneCh = nil
+			if resCh != nil {
+				select {
+				case res, ok := <-resCh:
+					if ok && res != nil && res.StatusCode() >= 200 {
+						if debug {
+							fmt.Printf("[SIP] Incoming response (%s): %d %s\n%s\n", label, res.StatusCode(), res.Reason(), res.String())
+						}
+						return res, nil
+					}
+				default:
+				}
+			}
+			if errCh != nil {
+				select {
+				case err, errOk := <-errCh:
+					if errOk && err != nil {
+						return nil, err
+					}
+				default:
+				}
+			}
+			return nil, fmt.Errorf("SIP transaction terminated without final response (%s)", label)
+
+		case <-ctx.Done():
+			_ = tx.Cancel()
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (c *Client) createBaseRequest(method sip.RequestMethod, fromUri, toUri, recipientUri sip.Uri) sip.Request {

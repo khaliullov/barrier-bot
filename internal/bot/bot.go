@@ -45,11 +45,24 @@ type Session struct {
 	LastMenuID int // ID сообщения, которое редактируется
 }
 
+const (
+	telegramPollTimeoutSeconds = 60
+	telegramMinPollBackoff     = 1 * time.Second
+	telegramMaxPollBackoff     = 30 * time.Second
+	maxConcurrentHandlers      = 64
+	slowUpdateThreshold        = 25 * time.Second
+)
+
 type Bot struct {
 	api       *tgbotapi.BotAPI
 	store     *storage.Store
 	sipClient *sip.Client
 	webServer *web.Server
+
+	// Overridable in tests; defaults to b.api.GetUpdates.
+	fetchUpdates func(tgbotapi.UpdateConfig) ([]tgbotapi.Update, error)
+	pollMinDelay time.Duration
+	pollMaxDelay time.Duration
 
 	cooldowns       sync.Map // barrierPhone -> time.Time
 	sessions        sync.Map // userID -> Session
@@ -74,13 +87,14 @@ func NewBot(token string, store *storage.Store, sipClient *sip.Client, forceIPv6
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 75 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
 	// Robust HTTP Client Configuration
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   time.Minute * 2, // Slightly more than the long-polling timeout
+		Timeout:   80 * time.Second, // > 60s long-polling timeout + margin
 	}
 
 	api, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, client)
@@ -243,52 +257,127 @@ func (b *Bot) notifyMasterAdminBarrierError(phone string, userID int64, source s
 
 func (b *Bot) Run(ctx context.Context) {
 	// Регистрация глобальных команд
-	b.registerGlobalCommands()
+	if b.api != nil {
+		b.registerGlobalCommands()
+	}
+
+	fetch := b.fetchUpdates
+	if fetch == nil {
+		fetch = b.api.GetUpdates
+	}
+
+	minBackoff := b.pollMinDelay
+	if minBackoff <= 0 {
+		minBackoff = telegramMinPollBackoff
+	}
+	maxBackoff := b.pollMaxDelay
+	if maxBackoff <= 0 {
+		maxBackoff = telegramMaxPollBackoff
+	}
 
 	u := tgbotapi.NewUpdate(0)
-	u.Timeout = 60
+	u.Timeout = telegramPollTimeoutSeconds
+
+	sem := make(chan struct{}, maxConcurrentHandlers)
+	backoff := minBackoff
+	consecutiveErrors := 0
+
+	log.Println("Telegram update listener started")
 
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			log.Println("Stopping Telegram bot...")
 			return
-		default:
-			// Improved Update Fetching Loop
-			updates := b.api.GetUpdatesChan(u)
+		}
 
-			log.Println("Telegram update listener started")
-			if err := b.processUpdates(ctx, updates); err != nil {
-				log.Printf("Update processing stopped: %v. Re-initializing in 5 seconds...", err)
-				select {
-				case <-time.After(5 * time.Second):
-				case <-ctx.Done():
-					return
+		updates, err := b.getUpdatesWithContext(ctx, fetch, u)
+		if err != nil {
+			if ctx.Err() != nil {
+				log.Println("Stopping Telegram bot...")
+				return
+			}
+			consecutiveErrors++
+			log.Printf("TELEGRAM_POLL_ERROR consecutive=%d retry_in=%v error=%v", consecutiveErrors, backoff, err)
+
+			if consecutiveErrors >= 3 && b.api != nil {
+				if hc, ok := b.api.Client.(*http.Client); ok {
+					hc.CloseIdleConnections()
 				}
+			}
+
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				log.Println("Stopping Telegram bot...")
+				return
+			}
+
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		if consecutiveErrors > 0 {
+			log.Printf("TELEGRAM_POLL_RECOVERED after_errors=%d", consecutiveErrors)
+			consecutiveErrors = 0
+			backoff = minBackoff
+		}
+
+		for _, update := range updates {
+			if update.UpdateID >= u.Offset {
+				u.Offset = update.UpdateID + 1
+			}
+			upd := update
+			select {
+			case sem <- struct{}{}:
+				go func() {
+					defer func() { <-sem }()
+					b.safeHandleUpdate(upd)
+				}()
+			case <-ctx.Done():
+				log.Println("Stopping Telegram bot...")
+				return
 			}
 		}
 	}
 }
 
-func (b *Bot) processUpdates(ctx context.Context, updates tgbotapi.UpdatesChannel) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case update, ok := <-updates:
-			if !ok {
-				return fmt.Errorf("updates channel closed")
-			}
-			b.safeHandleUpdate(update)
-		}
+func (b *Bot) getUpdatesWithContext(
+	ctx context.Context,
+	fetch func(tgbotapi.UpdateConfig) ([]tgbotapi.Update, error),
+	cfg tgbotapi.UpdateConfig,
+) ([]tgbotapi.Update, error) {
+	type pollResult struct {
+		updates []tgbotapi.Update
+		err     error
+	}
+	ch := make(chan pollResult, 1)
+	go func() {
+		updates, err := fetch(cfg)
+		ch <- pollResult{updates: updates, err: err}
+	}()
+
+	select {
+	case res := <-ch:
+		return res.updates, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
 func (b *Bot) safeHandleUpdate(update tgbotapi.Update) {
+	start := time.Now()
 	// Panic Recovery in Main Loop
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("Recovered from panic in Telegram update handler: %v", r)
+		}
+		if elapsed := time.Since(start); elapsed > slowUpdateThreshold {
+			log.Printf("TELEGRAM_UPDATE_SLOW update_id=%d duration=%v", update.UpdateID, elapsed)
 		}
 	}()
 

@@ -2,14 +2,18 @@ package bot
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
@@ -105,5 +109,58 @@ func TestNotifyMasterAdminBarrierError(t *testing.T) {
 		if !strings.Contains(msg.Text, want) {
 			t.Errorf("expected notification text to contain %q, got:\n%s", want, msg.Text)
 		}
+	}
+}
+
+func TestRunPollBackoffRecoveryAndOffset(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int32
+	var seenOffsets []int
+	var mu sync.Mutex
+
+	b := &Bot{
+		pollMinDelay: 5 * time.Millisecond,
+		pollMaxDelay: 20 * time.Millisecond,
+		fetchUpdates: func(cfg tgbotapi.UpdateConfig) ([]tgbotapi.Update, error) {
+			mu.Lock()
+			seenOffsets = append(seenOffsets, cfg.Offset)
+			mu.Unlock()
+
+			n := calls.Add(1)
+			switch n {
+			case 1, 2:
+				return nil, errors.New("temporary network failure")
+			case 3:
+				return []tgbotapi.Update{{UpdateID: 100}}, nil
+			case 4:
+				cancel()
+				return nil, context.Canceled
+			default:
+				return nil, context.Canceled
+			}
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		b.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Bot.Run did not stop cleanly")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenOffsets) < 4 {
+		t.Fatalf("expected at least 4 poll calls, got %d (%v)", len(seenOffsets), seenOffsets)
+	}
+	if seenOffsets[3] != 101 {
+		t.Fatalf("expected offset to advance to 101 after UpdateID 100, got %d (all: %v)", seenOffsets[3], seenOffsets)
 	}
 }
