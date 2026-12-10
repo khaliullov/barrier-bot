@@ -158,7 +158,7 @@ func (c *Client) Start() {
 				} else {
 					consecutiveFailures = 0
 					delay = c.currentRegisterDelay()
-					fmt.Printf("Periodic registration successful (next in %v)\n", delay)
+					fmt.Printf("[SIP] Periodic registration 200 OK (%s, next in %v)\n", c.serverExpiresString(), delay)
 				}
 				cancel()
 				timer.Reset(delay)
@@ -574,12 +574,17 @@ func (c *Client) updateRegistrationExpires(res sip.Response) {
 	c.serverExpires = expires
 	c.hasServerExpires = ok
 	c.mu.Unlock()
+}
 
-	if ok {
-		fmt.Printf("[SIP] Registration 200 OK: server Expires=%ds\n", expires)
-	} else {
-		fmt.Println("[SIP] Registration 200 OK: server Expires header not present")
+func (c *Client) serverExpiresString() string {
+	c.mu.RLock()
+	exp := c.serverExpires
+	hasExp := c.hasServerExpires
+	c.mu.RUnlock()
+	if hasExp {
+		return fmt.Sprintf("Expires=%ds", exp)
 	}
+	return "Expires=none"
 }
 
 func extractResponseExpires(res sip.Response, localUser string) (uint32, bool) {

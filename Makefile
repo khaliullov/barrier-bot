@@ -64,3 +64,14 @@ run:
 
 test:
 	go test -v ./...
+
+.PHONY: export
+export:
+	@find . -type f \( -name "*.go" -o -name "*.md" -o -name "*.yaml" -o -name "*.yml" -o -name "*.json" -o -name "*.mod" -o -name "*.sum" -o -name "Dockerfile" -o -name "*.toml" \) \
+	    ! -path "*/.*" \
+	    ! -path "*/config.toml" \
+	    -exec sh -c 'for file do \
+	        echo "== $$file"; \
+	        cat "$$file"; \
+	    echo ""; \
+	done' _ {} +

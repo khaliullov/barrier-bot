@@ -1,0 +1,4012 @@
+== ./cmd/bot/main.go
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/khaliullov/barrier-bot/internal/bot"
+	"github.com/khaliullov/barrier-bot/internal/config"
+	"github.com/khaliullov/barrier-bot/internal/sip"
+	"github.com/khaliullov/barrier-bot/internal/storage"
+	"github.com/khaliullov/barrier-bot/internal/web"
+)
+
+func main() {
+	configPath := flag.String("config", "/etc/barrier-bot/config.toml", "path to config file")
+	flag.Parse()
+
+	// 1. Load Config
+	cfgManager, err := config.NewManager(*configPath)
+	if err != nil {
+		// Fallback to local config if default /etc path doesn't exist
+		if *configPath == "/etc/barrier-bot/config.toml" {
+			if _, errLocal := os.Stat("config.toml"); errLocal == nil {
+				log.Println("Config not found in /etc, falling back to ./config.toml")
+				cfgManager, err = config.NewManager("config.toml")
+			}
+		}
+
+		if err != nil {
+			log.Fatalf("Failed to load config: %v", err)
+		}
+	}
+	cfg := cfgManager.Config()
+
+	// 2. Initialize SIP Client
+	sipClient, err := sip.NewClient(cfg.SIP.Host, cfg.SIP.OutboundProxy, cfg.SIP.Port, cfg.SIP.User, cfg.SIP.Password, cfg.Debug)
+	if err != nil {
+		log.Fatalf("Failed to initialize SIP client: %v", err)
+	}
+	defer sipClient.Close()
+	sipClient.Start()
+
+	// Perform initial registration to detect NAT and verify credentials
+	ctxReg, cancelReg := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := sipClient.Register(ctxReg); err != nil {
+		log.Printf("Initial SIP registration failed (NAT detection might be limited): %v", err)
+	} else {
+		log.Println("SIP registration successful")
+	}
+	cancelReg()
+
+	// 3. Initialize Storage/Store
+	store := storage.NewStore(cfgManager)
+
+	// 4. Initialize Web Server (if enabled)
+	var webServer *web.Server
+	if cfg.Web.Enabled {
+		webServer = web.NewServer(cfg.Web, store, nil) // status sync.Map will be passed by Bot
+		go func() {
+			if err := webServer.Start(); err != nil {
+				log.Printf("Web server error: %v", err)
+			}
+		}()
+	}
+
+	// 5. Initialize Bot
+	telegramBot, err := bot.NewBot(cfg.TelegramToken, store, sipClient, cfg.ForceIPv6, webServer)
+	if err != nil {
+		log.Fatalf("Failed to initialize Telegram bot: %v", err)
+	}
+
+	// 6. Run with Graceful Shutdown
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	log.Println("Barrier Bot is starting...")
+	go telegramBot.Run(ctx)
+
+	// Wait for termination
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+
+	log.Println("Shutting down...")
+	cancel() // Signal context cancellation
+
+	// Give some time for components to stop cleanly
+	time.Sleep(time.Second)
+	log.Println("Process finished.")
+}
+
+== ./config.example.toml
+# Токен Telegram бота от @BotFather
+telegram_token = "123456789:ABCDefGhIJKlmNoPQRsTuvWxYz"
+
+# ID супер-администратора (можно узнать у @userinfobot)
+master_admin_id = 123456789
+
+# Включить подробные логи SIP и Telegram
+debug = true
+
+# Принудительно использовать IPv6 для соединения с Telegram API
+force_ipv6 = true
+
+[web]
+# Включить веб-интерфейс для гостей
+enabled = true
+port = 8080
+prefix = "/guest"
+# Публичный адрес бота для формирования ссылок
+base_url = "https://your-domain.com"
+# Секретный токен для системного доступа (опционально)
+secret_token = "change-me-to-something-secure"
+
+[sip]
+# Настройки SIP провайдера (пример для Мегафон Мультифон)
+host = "multifon.ru"
+outbound_proxy = "sbc.megafon.ru"
+port = 5060
+# Логин SIP (обычно номер телефона без +)
+user = "79261234567"
+password = "your_sip_password"
+
+# Список зарегистрированных шлагбаумов
+[[barriers]]
+phone = "79991234567"
+name = "Северные ворота"
+
+[[barriers]]
+phone = "79997654321"
+name = "Въезд на парковку"
+
+# Список пользователей системы
+[[users]]
+telegram_id = 123456789
+username = "admin_user"
+full_name = "Иван Иванов"
+created_at = 2026-06-30T12:00:00Z
+
+# Права доступа к шлагбаумам
+[[accesses]]
+id = "1"
+user_id = 123456789
+barrier_id = "79991234567"
+type = "USER" # OWNER, USER, GUEST
+expires_at = 0001-01-01T00:00:00Z # Бессрочно
+created_by = 123456789
+created_at = 2026-06-30T12:00:00Z
+
+# Администраторы шлагбаумов
+[[administrators]]
+user_id = 123456789
+barrier_id = "79991234567"
+role = "SUPER_ADMIN" # SUPER_ADMIN, BARRIER_ADMIN
+created_by = 0
+created_at = 2026-06-30T12:00:00Z
+
+# Логи действий администраторов (обновляются автоматически)
+[admin_logs]
+
+== ./go.mod
+module github.com/khaliullov/barrier-bot
+
+go 1.22
+
+require (
+	github.com/BurntSushi/toml v1.3.2
+	github.com/ghettovoice/gosip v0.0.0-20260603143348-d1f3b494c69a
+	github.com/go-telegram-bot-api/telegram-bot-api/v5 v5.5.1
+)
+
+require (
+	github.com/discoviking/fsm v0.0.0-20150126104936-f4a273feecca // indirect
+	github.com/gobwas/httphead v0.1.0 // indirect
+	github.com/gobwas/pool v0.2.1 // indirect
+	github.com/gobwas/ws v1.1.0-rc.1 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
+	github.com/mattn/go-colorable v0.1.4 // indirect
+	github.com/mattn/go-isatty v0.0.8 // indirect
+	github.com/mgutz/ansi v0.0.0-20170206155736-9520e82c474b // indirect
+	github.com/satori/go.uuid v1.2.1-0.20181028125025-b2ce2384e17b // indirect
+	github.com/sirupsen/logrus v1.8.3 // indirect
+	github.com/tevino/abool v0.0.0-20170917061928-9b9efcf221b5 // indirect
+	github.com/x-cray/logrus-prefixed-formatter v0.5.2 // indirect
+	golang.org/x/crypto v0.0.0-20200622213623-75b288015ac9 // indirect
+	golang.org/x/sys v0.1.0 // indirect
+)
+
+== ./internal/config/config.go
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+type Role string
+
+const (
+	RoleSuperAdmin   Role = "SUPER_ADMIN"
+	RoleBarrierAdmin Role = "BARRIER_ADMIN"
+	RoleUser         Role = "USER"
+)
+
+type AccessType string
+
+const (
+	AccessTypeOwner AccessType = "OWNER"
+	AccessTypeUser  AccessType = "USER"
+	AccessTypeGuest AccessType = "GUEST"
+)
+
+type BarrierStatus string
+
+const (
+	StatusOnline  BarrierStatus = "ONLINE"
+	StatusOffline BarrierStatus = "OFFLINE"
+	StatusOpening BarrierStatus = "OPENING"
+	StatusOpened  BarrierStatus = "OPENED"
+	StatusError   BarrierStatus = "ERROR"
+)
+
+type SIPConfig struct {
+	Host          string `toml:"host"`
+	OutboundProxy string `toml:"outbound_proxy"`
+	Port          int    `toml:"port"`
+	User          string `toml:"user"`
+	Password      string `toml:"password"`
+}
+
+type WebConfig struct {
+	Enabled     bool   `toml:"enabled"`
+	Port        int    `toml:"port"`
+	Prefix      string `toml:"prefix"`
+	SecretToken string `toml:"secret_token"`
+	BaseURL     string `toml:"base_url"` // e.g., https://mybot.com
+}
+
+type Barrier struct {
+	Phone string `toml:"phone"`
+	Name  string `toml:"name"`
+}
+
+type User struct {
+	TelegramID int64     `toml:"telegram_id"`
+	Username   string    `toml:"username"`
+	FullName   string    `toml:"full_name"`
+	CreatedAt  time.Time `toml:"created_at"`
+	WebToken   string    `toml:"web_token"`
+}
+
+type Access struct {
+	ID        string     `toml:"id"`
+	UserID    int64      `toml:"user_id"`
+	BarrierID string     `toml:"barrier_id"` // Phone number used as ID
+	Type      AccessType `toml:"type"`
+	ExpiresAt time.Time  `toml:"expires_at"`
+	CreatedBy int64      `toml:"created_by"`
+	CreatedAt time.Time  `toml:"created_at"`
+}
+
+type Admin struct {
+	UserID    int64     `toml:"user_id"`
+	BarrierID string    `toml:"barrier_id"` // Empty for SUPER_ADMIN
+	Role      Role      `toml:"role"`
+	CreatedBy int64     `toml:"created_by"`
+	CreatedAt time.Time `toml:"created_at"`
+}
+
+type LogEntry struct {
+	UserID    int64     `toml:"user_id"`
+	Username  string    `toml:"username"`
+	Timestamp time.Time `toml:"timestamp"`
+	Status    string    `toml:"status"`
+}
+
+type AdminLog struct {
+	Timestamp time.Time `toml:"timestamp"`
+	AdminID   int64     `toml:"admin_id"`
+	AdminName string    `toml:"admin_name"`
+	Action    string    `toml:"action"`
+	Target    string    `toml:"target"`
+	Barrier   string    `toml:"barrier"`
+	Details   string    `toml:"details"`
+}
+
+type AnonymousAccess struct {
+	Token     string    `toml:"token"`
+	BarrierID string    `toml:"barrier_id"`
+	ExpiresAt time.Time `toml:"expires_at"`
+	CreatedBy int64     `toml:"created_by"`
+}
+
+type AccessRequest struct {
+	ID        string    `toml:"id"`
+	UserID    int64     `toml:"user_id"`
+	BarrierID string    `toml:"barrier_id"`
+	AdminID   int64     `toml:"admin_id"`
+	Status    string    `toml:"status"` // PENDING, APPROVED, REJECTED
+	CreatedAt time.Time `toml:"created_at"`
+}
+
+type Config struct {
+	TelegramToken string `toml:"telegram_token"`
+	MasterAdminID int64  `toml:"master_admin_id"`
+	Debug         bool   `toml:"debug"`
+	ForceIPv6     bool   `toml:"force_ipv6"`
+
+	SIP SIPConfig `toml:"sip"`
+	Web WebConfig `toml:"web"`
+
+	Barriers          []Barrier         `toml:"barriers"`
+	Users             []User            `toml:"users"`
+	Accesses          []Access          `toml:"accesses"`
+	Admins            []Admin           `toml:"administrators"`
+	AnonymousAccesses []AnonymousAccess `toml:"anonymous_accesses"`
+	AccessRequests    []AccessRequest   `toml:"access_requests"`
+
+	// AuditLogs maps Barrier Phone -> List of LogEntry (max 10)
+	AuditLogs map[string][]LogEntry `toml:"audit_logs"`
+	AdminLogs []AdminLog            `toml:"admin_logs"`
+
+	// Migration helpers (not persisted if omitted in write)
+	OldAdminPermissions map[string][]string `toml:"admin_permissions"`
+	OldBarrierUsers     map[string][]int64  `toml:"barrier_users"`
+}
+
+type Manager struct {
+	mu   sync.RWMutex
+	path string
+	cfg  *Config
+}
+
+func NewManager(path string) (*Manager, error) {
+	m := &Manager{path: path}
+	if err := m.Reload(); err != nil {
+		if os.IsNotExist(err) {
+			m.cfg = &Config{
+				AuditLogs: make(map[string][]LogEntry),
+			}
+			return m, nil
+		}
+		return nil, err
+	}
+	m.migrate()
+	return m, nil
+}
+
+func (m *Manager) Reload() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var cfg Config
+	if _, err := toml.DecodeFile(m.path, &cfg); err != nil {
+		return err
+	}
+
+	if cfg.AuditLogs == nil {
+		cfg.AuditLogs = make(map[string][]LogEntry)
+	}
+
+	m.cfg = &cfg
+	return nil
+}
+
+func (m *Manager) migrate() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	changed := false
+	// Migrate users
+	for phone, userIDs := range m.cfg.OldBarrierUsers {
+		for _, uid := range userIDs {
+			found := false
+			for _, a := range m.cfg.Accesses {
+				if a.UserID == uid && a.BarrierID == phone {
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.cfg.Accesses = append(m.cfg.Accesses, Access{
+					ID:        fmt.Sprintf("migrated_%d_%s", uid, phone),
+					UserID:    uid,
+					BarrierID: phone,
+					Type:      AccessTypeUser,
+					CreatedAt: time.Now(),
+				})
+				changed = true
+			}
+		}
+	}
+
+	// Migrate admins
+	for uidStr, phones := range m.cfg.OldAdminPermissions {
+		uid, err := strconv.ParseInt(uidStr, 10, 64)
+		if err != nil {
+			continue
+		}
+		for _, phone := range phones {
+			found := false
+			for _, a := range m.cfg.Admins {
+				if a.UserID == uid && a.BarrierID == phone {
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.cfg.Admins = append(m.cfg.Admins, Admin{
+					UserID:    uid,
+					BarrierID: phone,
+					Role:      RoleBarrierAdmin,
+					CreatedAt: time.Now(),
+				})
+				changed = true
+			}
+		}
+	}
+
+	if changed {
+		m.cfg.OldBarrierUsers = nil
+		m.cfg.OldAdminPermissions = nil
+		m.saveLocked()
+	}
+}
+
+func (m *Manager) Config() Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return *m.cfg
+}
+
+// Update executes a function that modifies the config and then saves it atomically.
+func (m *Manager) Update(fn func(*Config)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	fn(m.cfg)
+	return m.saveLocked()
+}
+
+func (m *Manager) cleanupLocked() {
+	now := time.Now()
+
+	// 1. Remove expired accesses
+	var activeAccesses []Access
+	for _, a := range m.cfg.Accesses {
+		if !a.ExpiresAt.IsZero() && a.ExpiresAt.Before(now) {
+			continue
+		}
+		activeAccesses = append(activeAccesses, a)
+	}
+	m.cfg.Accesses = activeAccesses
+
+	// 1.1 Remove expired anonymous accesses
+	var activeAnon []AnonymousAccess
+	for _, a := range m.cfg.AnonymousAccesses {
+		if a.ExpiresAt.Before(now) {
+			continue
+		}
+		activeAnon = append(activeAnon, a)
+	}
+	m.cfg.AnonymousAccesses = activeAnon
+
+	// 2. Remove orphaned users
+	referencedUsers := make(map[int64]bool)
+	referencedUsers[m.cfg.MasterAdminID] = true
+	for _, a := range m.cfg.Accesses {
+		referencedUsers[a.UserID] = true
+		referencedUsers[a.CreatedBy] = true
+	}
+	for _, adm := range m.cfg.Admins {
+		referencedUsers[adm.UserID] = true
+		referencedUsers[adm.CreatedBy] = true
+	}
+
+	var activeUsers []User
+	for _, u := range m.cfg.Users {
+		if referencedUsers[u.TelegramID] {
+			activeUsers = append(activeUsers, u)
+		}
+	}
+	m.cfg.Users = activeUsers
+
+	// 3. Enforce ring buffer size 10 for audit_logs
+	for phone, logs := range m.cfg.AuditLogs {
+		if len(logs) > 10 {
+			m.cfg.AuditLogs[phone] = logs[len(logs)-10:]
+		}
+	}
+
+	// 4. Enforce ring buffer size 10 for admin_logs
+	if len(m.cfg.AdminLogs) > 10 {
+		m.cfg.AdminLogs = m.cfg.AdminLogs[len(m.cfg.AdminLogs)-10:]
+	}
+}
+
+func (m *Manager) saveLocked() error {
+	// Call cleanup at the BEGINNING of saveLocked()
+	m.cleanupLocked()
+
+	// Atomic write: write to temp file then rename
+	tmpPath := m.path + ".tmp"
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return fmt.Errorf("failed to create temp file: %w", err)
+	}
+	defer f.Close()
+
+	if err := toml.NewEncoder(f).Encode(m.cfg); err != nil {
+		return fmt.Errorf("failed to encode toml: %w", err)
+	}
+	f.Sync()
+	f.Close()
+
+	if err := os.Rename(tmpPath, m.path); err != nil {
+		return fmt.Errorf("failed to rename temp file: %w", err)
+	}
+
+	return nil
+}
+
+func (m *Manager) AddLog(phone string, entry LogEntry) error {
+	return m.Update(func(cfg *Config) {
+		logs := cfg.AuditLogs[phone]
+		logs = append(logs, entry)
+		if len(logs) > 10 {
+			logs = logs[len(logs)-10:]
+		}
+		cfg.AuditLogs[phone] = logs
+	})
+}
+
+func (m *Manager) AddAdminLog(log AdminLog) error {
+	return m.Update(func(cfg *Config) {
+		cfg.AdminLogs = append(cfg.AdminLogs, log)
+		if len(cfg.AdminLogs) > 10 {
+			cfg.AdminLogs = cfg.AdminLogs[len(cfg.AdminLogs)-100:]
+		}
+	})
+}
+
+== ./internal/web/server.go
+package web
+
+import (
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/khaliullov/barrier-bot/internal/config"
+	"github.com/khaliullov/barrier-bot/internal/storage"
+)
+
+type StatusUpdate struct {
+	BarrierID    string `json:"barrier_id"`
+	Status       string `json:"status"`
+	LastOpenTime string `json:"last_open_time"`
+}
+
+type Server struct {
+	config   config.WebConfig
+	store    *storage.Store
+	clients  map[*websocket.Conn]bool
+	mu       sync.Mutex
+	upgrader websocket.Upgrader
+
+	// Callback to trigger barrier opening from bot package
+	OpenFunc func(barrierID string, userID int64, source string) error
+
+	// Access to current statuses (shared with Bot)
+	Statuses *sync.Map // barrierPhone -> config.BarrierStatus
+}
+
+func NewServer(cfg config.WebConfig, store *storage.Store, statuses *sync.Map) *Server {
+	return &Server{
+		config:  cfg,
+		store:   store,
+		clients: make(map[*websocket.Conn]bool),
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(r *http.Request) bool { return true },
+		},
+		Statuses: statuses,
+	}
+}
+
+func (s *Server) Start() error {
+	mux := http.NewServeMux()
+	prefix := s.config.Prefix
+	if prefix == "" {
+		prefix = "/"
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+
+	mux.HandleFunc(prefix, s.handleIndex)
+	mux.HandleFunc(prefix+"index.html", s.handleIndex)
+	mux.HandleFunc(prefix+"ws.php", s.handleWS)
+	mux.HandleFunc(prefix+"api/open/", s.handleOpenAPI)
+
+	addr := fmt.Sprintf(":%d", s.config.Port)
+	fmt.Printf("Web server starting on %s with prefix %s\n", addr, prefix)
+	return http.ListenAndServe(addr, mux)
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	prefix := s.config.Prefix
+	if prefix == "" {
+		prefix = "/"
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+
+	// Allow both the prefix root and index.html
+	if r.URL.Path != prefix && r.URL.Path != prefix+"index.html" {
+		http.NotFound(w, r)
+		return
+	}
+
+	token := r.URL.Query().Get("token")
+	user, ok := s.store.GetUserByToken(token)
+	var barriers []config.Barrier
+	var name string
+
+	if ok {
+		// User with token exists
+		if !s.store.IsGuestOnly(user.TelegramID) {
+			http.Error(w, "Веб-интерфейс доступен только гостям.", http.StatusForbidden)
+			return
+		}
+		barriers = s.store.GetUserBarriers(user.TelegramID)
+		name = user.FullName
+	} else {
+		// Try anonymous access
+		anon, ok := s.store.GetAnonymousAccess(token)
+		if !ok {
+			http.Error(w, "У вас нет доступа к этой странице. Получите ссылку у бота.", http.StatusUnauthorized)
+			return
+		}
+		// Show only the specific barrier
+		allBarriers := s.store.GetBarriers()
+		for _, b := range allBarriers {
+			if b.Phone == anon.BarrierID {
+				barriers = append(barriers, b)
+				break
+			}
+		}
+		name = "Анонимный гость"
+	}
+
+	tmpl := `
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Barrier Guest Access</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body { font-family: sans-serif; padding: 20px; background: #f0f2f5; }
+        .barrier { background: white; padding: 15px; margin-bottom: 10px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        .status { font-weight: bold; }
+        button { padding: 10px 20px; font-size: 16px; cursor: pointer; background: #007bff; color: white; border: none; border-radius: 4px; }
+        button:disabled { background: #ccc; }
+        .StatusONLINE { color: green; }
+        .StatusOPENING { color: orange; }
+        .StatusERROR { color: red; }
+        .StatusOPENED { color: blue; }
+        .user-info { margin-bottom: 20px; font-size: 14px; color: #666; }
+    </style>
+</head>
+<body>
+    <h1>Управление шлагбаумами</h1>
+    <div class="user-info">Пользователь: {{.UserName}}</div>
+    <div id="barriers">
+        {{range .Barriers}}
+        <div class="barrier" id="barrier-{{.Phone}}">
+            <h3>{{.Name}}</h3>
+            <p>Статус: <span class="status" id="status-{{.Phone}}">Загрузка...</span></p>
+            <p>Последнее открытие: <span id="time-{{.Phone}}">...</span></p>
+            <button onclick="openBarrier('{{.Phone}}')" id="btn-{{.Phone}}">Открыть</button>
+        </div>
+        {{end}}
+    </div>
+
+    <script>
+        const prefix = "{{.Prefix}}";
+        const token = "{{.Token}}";
+
+        function updateUI(data) {
+            const statusEl = document.getElementById("status-" + data.barrier_id);
+            const timeEl = document.getElementById("time-" + data.barrier_id);
+            const btn = document.getElementById("btn-" + data.barrier_id);
+
+            if (statusEl) {
+                statusEl.innerText = data.status;
+                statusEl.className = "status Status" + data.status;
+            }
+            if (timeEl && data.last_open_time) timeEl.innerText = data.last_open_time;
+            if (btn) btn.disabled = (data.status === "OPENING");
+        }
+
+        function openBarrier(id) {
+            const btn = document.getElementById("btn-" + id);
+            if (btn) btn.disabled = true;
+
+            fetch(prefix + "/api/open/" + id + ".php?token=" + token, { method: "POST" })
+                .then(r => r.json())
+                .then(data => {
+                    if (!data.success) {
+                        alert("Ошибка: " + data.error);
+                        if (btn) btn.disabled = false;
+                    }
+                })
+                .catch(err => {
+                    alert("Network error");
+                    if (btn) btn.disabled = false;
+                });
+        }
+
+        function connectWS() {
+            const protocol = window.location.protocol === "https:" ? "wss://" : "ws://";
+            const ws = new WebSocket(protocol + window.location.host + prefix + "/ws.php?token=" + token);
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                updateUI(data);
+            };
+            ws.onclose = () => {
+                setTimeout(connectWS, 2000);
+            };
+        }
+        connectWS();
+    </script>
+</body>
+</html>`
+
+	// Filter barriers based on user permissions
+	data := struct {
+		Barriers []config.Barrier
+		Prefix   string
+		Token    string
+		UserName string
+	}{
+		Barriers: barriers,
+		Prefix:   strings.TrimSuffix(prefix, "/"),
+		Token:    token,
+		UserName: name,
+	}
+
+	t := template.Must(template.New("index").Parse(tmpl))
+	t.Execute(w, data)
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	user, userOk := s.store.GetUserByToken(token)
+	anon, anonOk := s.store.GetAnonymousAccess(token)
+
+	if !userOk && !anonOk {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	var barriers []config.Barrier
+	if userOk {
+		barriers = s.store.GetUserBarriers(user.TelegramID)
+	} else {
+		allBarriers := s.store.GetBarriers()
+		for _, b := range allBarriers {
+			if b.Phone == anon.BarrierID {
+				barriers = append(barriers, b)
+				break
+			}
+		}
+	}
+
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.clients[conn] = true
+	s.mu.Unlock()
+
+	// Send initial states for barriers this client can see
+	for _, b := range barriers {
+		status, _ := s.Statuses.Load(b.Phone)
+		lastTime := s.store.GetLastOpenTime(b.Phone)
+		update := StatusUpdate{
+			BarrierID:    b.Phone,
+			Status:       fmt.Sprintf("%v", status),
+			LastOpenTime: lastTime.Format("02.01 15:04"),
+		}
+		if lastTime.IsZero() {
+			update.LastOpenTime = "Никогда"
+		}
+		conn.WriteJSON(update)
+	}
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.clients, conn)
+			s.mu.Unlock()
+			conn.Close()
+		}()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				break
+			}
+		}
+	}()
+}
+
+func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		token = r.Header.Get("X-Guest-Token")
+	}
+
+	user, userOk := s.store.GetUserByToken(token)
+	anon, anonOk := s.store.GetAnonymousAccess(token)
+
+	if !userOk && !anonOk {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	prefix := s.config.Prefix
+	if prefix == "" {
+		prefix = "/"
+	}
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	apiPrefix := prefix + "api/open/"
+	barrierID := strings.TrimPrefix(r.URL.Path, apiPrefix)
+
+	if barrierID == "" {
+		http.Error(w, "Barrier ID required", http.StatusBadRequest)
+		return
+	}
+
+	barrierID = strings.TrimSuffix(barrierID, ".php")
+
+	var openerID int64
+	var openerName string
+
+	if userOk {
+		if !s.store.CanOpen(user.TelegramID, barrierID) {
+			http.Error(w, "Permission denied for this barrier", http.StatusForbidden)
+			return
+		}
+		openerID = user.TelegramID
+		openerName = user.FullName + " (Web)"
+	} else {
+		if anon.BarrierID != barrierID {
+			http.Error(w, "Permission denied for this barrier", http.StatusForbidden)
+			return
+		}
+		openerID = anon.CreatedBy // Attribution to the admin who created the link
+		openerName = "Анонимный гость"
+	}
+
+	err := s.OpenFunc(barrierID, openerID, openerName)
+
+	resp := struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error,omitempty"`
+	}{
+		Success: err == nil,
+	}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) NotifyStatusChange(barrierID string, status config.BarrierStatus) {
+	lastTime := s.store.GetLastOpenTime(barrierID)
+	update := StatusUpdate{
+		BarrierID:    barrierID,
+		Status:       string(status),
+		LastOpenTime: lastTime.Format("02.01 15:04"),
+	}
+	if lastTime.IsZero() {
+		update.LastOpenTime = "Никогда"
+	}
+
+	msg, _ := json.Marshal(update)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for client := range s.clients {
+		err := client.WriteMessage(websocket.TextMessage, msg)
+		if err != nil {
+			client.Close()
+			delete(s.clients, client)
+		}
+	}
+}
+
+== ./internal/storage/store.go
+package storage
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"time"
+
+	"github.com/khaliullov/barrier-bot/internal/config"
+)
+
+type Store struct {
+	manager *config.Manager
+}
+
+func NewStore(manager *config.Manager) *Store {
+	return &Store{manager: manager}
+}
+
+// Permission Checks
+
+func (s *Store) IsSuperAdmin(userID int64) bool {
+	cfg := s.manager.Config()
+	if cfg.MasterAdminID == userID {
+		return true
+	}
+	for _, admin := range cfg.Admins {
+		if admin.UserID == userID && admin.Role == config.RoleSuperAdmin {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) IsBarrierAdmin(userID int64, barrierID string) bool {
+	// Супер-админ является админом всех шлагбаумов
+	if s.IsSuperAdmin(userID) {
+		return true
+	}
+
+	cfg := s.manager.Config()
+	// Проверяем ТОЛЬКО список явных администраторов (cfg.Admins)
+	// Это исключает обычных пользователей и гостей из cfg.Accesses
+	for _, admin := range cfg.Admins {
+		if admin.UserID == userID && admin.BarrierID == barrierID && admin.Role == config.RoleBarrierAdmin {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) CanOpen(userID int64, barrierPhone string) bool {
+	if s.IsSuperAdmin(userID) {
+		return true
+	}
+	if s.IsBarrierAdmin(userID, barrierPhone) {
+		return true
+	}
+
+	cfg := s.manager.Config()
+	for _, access := range cfg.Accesses {
+		if access.UserID == userID && access.BarrierID == barrierPhone {
+			// Проверка срока действия
+			if access.ExpiresAt.IsZero() || access.ExpiresAt.After(time.Now()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Store) CanGrantGuestAccess(userID int64, barrierID string) bool {
+	if s.IsSuperAdmin(userID) {
+		return true
+	}
+	if s.IsBarrierAdmin(userID, barrierID) {
+		return true
+	}
+
+	cfg := s.manager.Config()
+	for _, access := range cfg.Accesses {
+		if access.UserID == userID && access.BarrierID == barrierID {
+			// Только USER или OWNER могут давать гостевой доступ
+			// GUEST не может плодить других гостей
+			if access.Type == config.AccessTypeUser || access.Type == config.AccessTypeOwner {
+				if access.ExpiresAt.IsZero() || access.ExpiresAt.After(time.Now()) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// User Management
+
+func (s *Store) GetUser(userID int64) (config.User, bool) {
+	cfg := s.manager.Config()
+	for _, u := range cfg.Users {
+		if u.TelegramID == userID {
+			return u, true
+		}
+	}
+	return config.User{}, false
+}
+
+func (s *Store) GetUserByToken(token string) (config.User, bool) {
+	if token == "" {
+		return config.User{}, false
+	}
+	cfg := s.manager.Config()
+	for _, u := range cfg.Users {
+		if u.WebToken == token {
+			return u, true
+		}
+	}
+	return config.User{}, false
+}
+
+func (s *Store) GetAnonymousAccess(token string) (config.AnonymousAccess, bool) {
+	if token == "" {
+		return config.AnonymousAccess{}, false
+	}
+	cfg := s.manager.Config()
+	for _, a := range cfg.AnonymousAccesses {
+		if a.Token == token {
+			if a.ExpiresAt.After(time.Now()) {
+				return a, true
+			}
+		}
+	}
+	return config.AnonymousAccess{}, false
+}
+
+func (s *Store) AddAnonymousAccess(adminID int64, barrierID string) (string, error) {
+	token := generateToken()
+	err := s.manager.Update(func(cfg *config.Config) {
+		cfg.AnonymousAccesses = append(cfg.AnonymousAccesses, config.AnonymousAccess{
+			Token:     token,
+			BarrierID: barrierID,
+			ExpiresAt: time.Now().Add(24 * time.Hour),
+			CreatedBy: adminID,
+		})
+	})
+	return token, err
+}
+
+func (s *Store) IsGuestOnly(userID int64) bool {
+	if s.IsSuperAdmin(userID) {
+		return false
+	}
+	cfg := s.manager.Config()
+	// Check if admin
+	for _, adm := range cfg.Admins {
+		if adm.UserID == userID {
+			return false
+		}
+	}
+	// Check accesses
+	isGuest := false
+	for _, a := range cfg.Accesses {
+		if a.UserID == userID {
+			if a.Type != config.AccessTypeGuest {
+				return false // Has regular access
+			}
+			if a.ExpiresAt.IsZero() || a.ExpiresAt.After(time.Now()) {
+				isGuest = true
+			}
+		}
+	}
+	return isGuest
+}
+
+func (s *Store) GetUserByUsername(username string) (config.User, bool) {
+	if username == "" {
+		return config.User{}, false
+	}
+	cleanUsername := username
+	if cleanUsername[0] == '@' {
+		cleanUsername = cleanUsername[1:]
+	}
+
+	cfg := s.manager.Config()
+	for _, u := range cfg.Users {
+		uClean := u.Username
+		if len(uClean) > 0 && uClean[0] == '@' {
+			uClean = uClean[1:]
+		}
+		if uClean == cleanUsername {
+			return u, true
+		}
+	}
+	return config.User{}, false
+}
+
+func (s *Store) UpsertUser(user config.User) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		var existingUserIndex = -1
+
+		// 1. Пытаемся найти пользователя по ID или по Username
+		for i, u := range cfg.Users {
+			if u.TelegramID != 0 && u.TelegramID == user.TelegramID {
+				existingUserIndex = i
+				break
+			}
+			if u.Username != "" && u.Username == user.Username {
+				existingUserIndex = i
+				break
+			}
+		}
+
+		if existingUserIndex != -1 {
+			existingUser := &cfg.Users[existingUserIndex]
+
+			// Если у найденного пользователя был ID 0, а теперь мы получили реальный ID
+			if existingUser.TelegramID == 0 && user.TelegramID != 0 {
+				oldID := int64(0)
+				newID := user.TelegramID
+
+				// Обновляем самого пользователя
+				existingUser.TelegramID = newID
+
+				// 2. Обновляем все записи в Accesses, где был ID 0
+				for j, a := range cfg.Accesses {
+					if a.UserID == oldID {
+						cfg.Accesses[j].UserID = newID
+					}
+				}
+
+				// 3. Обновляем все записи в Administrators
+				for j, adm := range cfg.Admins {
+					if adm.UserID == oldID {
+						cfg.Admins[j].UserID = newID
+					}
+				}
+			}
+
+			// Обновляем остальные данные
+			if user.Username != "" {
+				existingUser.Username = user.Username
+			}
+			if user.FullName != "" {
+				existingUser.FullName = user.FullName
+			}
+			if existingUser.WebToken == "" {
+				existingUser.WebToken = generateToken()
+			}
+		} else {
+			// Новый пользователь
+			if user.CreatedAt.IsZero() {
+				user.CreatedAt = time.Now()
+			}
+			if user.WebToken == "" {
+				user.WebToken = generateToken()
+			}
+			cfg.Users = append(cfg.Users, user)
+		}
+	})
+}
+
+func generateToken() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b)
+}
+
+// Access Management
+
+func (s *Store) GrantAccess(adminID int64, userID int64, barrierID string, expiresAt time.Time, accType config.AccessType) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		found := false
+		for i, a := range cfg.Accesses {
+			if a.UserID == userID && a.BarrierID == barrierID && a.Type == accType {
+				cfg.Accesses[i].ExpiresAt = expiresAt
+				cfg.Accesses[i].CreatedBy = adminID
+				found = true
+				break
+			}
+		}
+		if !found {
+			cfg.Accesses = append(cfg.Accesses, config.Access{
+				ID:        fmt.Sprintf("%d_%s_%d", userID, barrierID, time.Now().Unix()),
+				UserID:    userID,
+				BarrierID: barrierID,
+				Type:      accType,
+				ExpiresAt: expiresAt,
+				CreatedBy: adminID,
+				CreatedAt: time.Now(),
+			})
+		}
+	})
+}
+
+func (s *Store) RevokeAccess(userID int64, barrierID string) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		var newAccesses []config.Access
+		for _, a := range cfg.Accesses {
+			if a.UserID == userID && a.BarrierID == barrierID {
+				continue
+			}
+			newAccesses = append(newAccesses, a)
+		}
+		cfg.Accesses = newAccesses
+	})
+}
+
+func (s *Store) GetBarrierUsers(barrierID string) []config.Access {
+	var accesses []config.Access
+	cfg := s.manager.Config()
+	for _, a := range cfg.Accesses {
+		if a.BarrierID == barrierID {
+			accesses = append(accesses, a)
+		}
+	}
+	return accesses
+}
+
+func (s *Store) GetUserBarriers(userID int64) []config.Barrier {
+	cfg := s.manager.Config()
+	var barriers []config.Barrier
+	seen := make(map[string]bool)
+
+	// Super admins see all
+	if s.IsSuperAdmin(userID) {
+		return cfg.Barriers
+	}
+
+	// Barriers where user has explicit access
+	for _, a := range cfg.Accesses {
+		if a.UserID == userID && (a.ExpiresAt.IsZero() || a.ExpiresAt.After(time.Now())) {
+			if !seen[a.BarrierID] {
+				for _, b := range cfg.Barriers {
+					if b.Phone == a.BarrierID {
+						barriers = append(barriers, b)
+						seen[a.BarrierID] = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Barriers where user is admin
+	for _, adm := range cfg.Admins {
+		if adm.UserID == userID {
+			if !seen[adm.BarrierID] {
+				for _, b := range cfg.Barriers {
+					if b.Phone == adm.BarrierID {
+						barriers = append(barriers, b)
+						seen[adm.BarrierID] = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	return barriers
+}
+
+// Admin Management
+
+func (s *Store) AddAdmin(createdBy int64, userID int64, barrierID string, role config.Role) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		found := false
+		for i, a := range cfg.Admins {
+			if a.UserID == userID && a.BarrierID == barrierID {
+				cfg.Admins[i].Role = role
+				cfg.Admins[i].CreatedBy = createdBy
+				found = true
+				break
+			}
+		}
+		if !found {
+			cfg.Admins = append(cfg.Admins, config.Admin{
+				UserID:    userID,
+				BarrierID: barrierID,
+				Role:      role,
+				CreatedBy: createdBy,
+				CreatedAt: time.Now(),
+			})
+		}
+	})
+}
+
+func (s *Store) RemoveAdmin(userID int64, barrierID string) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		var newAdmins []config.Admin
+		for _, a := range cfg.Admins {
+			if a.UserID == userID && a.BarrierID == barrierID {
+				continue
+			}
+			newAdmins = append(newAdmins, a)
+		}
+		cfg.Admins = newAdmins
+	})
+}
+
+func (s *Store) GetBarrierAdmins(barrierID string) []config.Admin {
+	cfg := s.manager.Config()
+	var admins []config.Admin
+	seen := make(map[int64]bool)
+
+	// 1. Всегда добавляем Master Admin
+	admins = append(admins, config.Admin{
+		UserID:    cfg.MasterAdminID,
+		Role:      config.RoleSuperAdmin,
+		BarrierID: "", // Глобальный админ
+	})
+	seen[cfg.MasterAdminID] = true
+
+	// 2. Добавляем всех Super Admins
+	for _, a := range cfg.Admins {
+		if a.Role == config.RoleSuperAdmin {
+			if !seen[a.UserID] {
+				admins = append(admins, a)
+				seen[a.UserID] = true
+			}
+		}
+	}
+
+	// 3. Добавляем администраторов конкретного шлагбаума
+	for _, a := range cfg.Admins {
+		if a.BarrierID == barrierID && a.Role == config.RoleBarrierAdmin {
+			if !seen[a.UserID] {
+				admins = append(admins, a)
+				seen[a.UserID] = true
+			}
+		}
+	}
+
+	return admins
+}
+
+func (s *Store) AddAccessRequest(req *config.AccessRequest) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		if req.CreatedAt.IsZero() {
+			req.CreatedAt = time.Now()
+		}
+		if req.ID == "" {
+			req.ID = fmt.Sprintf("req_%d_%s_%d", req.UserID, req.BarrierID, time.Now().UnixNano())
+		}
+		cfg.AccessRequests = append(cfg.AccessRequests, *req)
+	})
+}
+
+func (s *Store) GetAccessRequest(id string) (config.AccessRequest, bool) {
+	cfg := s.manager.Config()
+	for _, r := range cfg.AccessRequests {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return config.AccessRequest{}, false
+}
+
+func (s *Store) UpdateAccessRequestStatus(id string, status string) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		for i, r := range cfg.AccessRequests {
+			if r.ID == id {
+				cfg.AccessRequests[i].Status = status
+				break
+			}
+		}
+	})
+}
+
+// Barrier Management
+
+func (s *Store) GetBarriers() []config.Barrier {
+	return s.manager.Config().Barriers
+}
+
+func (s *Store) AddBarrier(phone, name string) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		for i, b := range cfg.Barriers {
+			if b.Phone == phone {
+				cfg.Barriers[i].Name = name
+				return
+			}
+		}
+		cfg.Barriers = append(cfg.Barriers, config.Barrier{Phone: phone, Name: name})
+	})
+}
+
+// Logging
+
+func (s *Store) AddLog(phone string, entry config.LogEntry) error {
+	return s.manager.AddLog(phone, entry)
+}
+
+func (s *Store) AddAdminLog(log config.AdminLog) error {
+	return s.manager.Update(func(cfg *config.Config) {
+		cfg.AdminLogs = append(cfg.AdminLogs, log)
+		// Keep last 100 admin logs?
+		if len(cfg.AdminLogs) > 100 {
+			cfg.AdminLogs = cfg.AdminLogs[len(cfg.AdminLogs)-100:]
+		}
+	})
+}
+
+func (s *Store) GetLogs(phone string) []config.LogEntry {
+	return s.manager.Config().AuditLogs[phone]
+}
+
+func (s *Store) GetAdminLogs() []config.AdminLog {
+	return s.manager.Config().AdminLogs
+}
+
+func (s *Store) GetConfig() config.Config {
+	return s.manager.Config()
+}
+
+func (s *Store) GetLastOpenTime(barrierID string) time.Time {
+	logs := s.GetLogs(barrierID)
+	for i := len(logs) - 1; i >= 0; i-- {
+		if logs[i].Status == "Opened" {
+			return logs[i].Timestamp
+		}
+	}
+	return time.Time{}
+}
+
+== ./internal/bot/handlers.go
+package bot
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+
+	"github.com/khaliullov/barrier-bot/internal/config"
+)
+
+func (b *Bot) handleCallback(query *tgbotapi.CallbackQuery) {
+	data := query.Data
+	userID := query.From.ID
+	chatID := query.Message.Chat.ID
+	messageID := query.Message.MessageID
+
+	b.api.Send(tgbotapi.NewCallback(query.ID, ""))
+
+	// Ensure user exists and has latest info
+	fullName := strings.TrimSpace(query.From.FirstName + " " + query.From.LastName)
+	if fullName == "" {
+		fullName = query.From.UserName
+	}
+	b.store.UpsertUser(config.User{
+		TelegramID: userID,
+		Username:   query.From.UserName,
+		FullName:   fullName,
+	})
+
+	// Очищаем состояние сессии при навигации через кнопки, если это не кнопки ввода данных (срок или подтверждение)
+	if !strings.HasPrefix(data, "exp_") && !strings.HasPrefix(data, "confirm_") {
+		b.sessions.Delete(userID)
+	}
+
+	switch {
+	// --- НАВИГАЦИЯ ---
+	case data == "main_menu":
+		b.sendMainMenu(chatID, userID, messageID)
+
+	case data == "barrier_list":
+		b.showBarrierList(chatID, userID, messageID)
+
+	case data == "request_access_list":
+		b.showRequestBarrierList(chatID, userID, messageID)
+
+	case strings.HasPrefix(data, "req_bar_"):
+		barrierID := strings.TrimPrefix(data, "req_bar_")
+		b.showRequestAdminList(chatID, userID, messageID, barrierID)
+
+	case strings.HasPrefix(data, "req_send_"):
+		parts := strings.Split(data, "_")
+		if len(parts) == 4 {
+			barrierID := parts[2]
+			adminID, _ := strconv.ParseInt(parts[3], 10, 64)
+			b.handleSendAccessRequest(chatID, userID, messageID, barrierID, adminID)
+		}
+
+	case strings.HasPrefix(data, "appr_guest_"):
+		requestID := strings.TrimPrefix(data, "appr_guest_")
+		b.handleApproveRequest(chatID, userID, messageID, requestID, config.AccessTypeGuest)
+
+	case strings.HasPrefix(data, "appr_user_"):
+		requestID := strings.TrimPrefix(data, "appr_user_")
+		b.handleApproveUserRequest(chatID, userID, messageID, requestID)
+
+	case strings.HasPrefix(data, "rej_req_"):
+		requestID := strings.TrimPrefix(data, "rej_req_")
+		b.handleRejectRequest(chatID, userID, messageID, requestID)
+
+	case strings.HasPrefix(data, "gen_web_link_"):
+		barrierID := strings.TrimPrefix(data, "gen_web_link_")
+		b.handleGenerateAnonymousLink(chatID, userID, messageID, barrierID)
+
+	case strings.HasPrefix(data, "guest_flow_"):
+		phone := strings.TrimPrefix(data, "guest_flow_")
+		b.showGuestFlowMenu(chatID, userID, messageID, phone)
+
+	case strings.HasPrefix(data, "ctrl_"):
+		phone := strings.TrimPrefix(data, "ctrl_")
+		b.showBarrierControl(chatID, userID, messageID, phone)
+
+	case data == "guest_access_menu":
+		b.startGuestAccess(chatID, userID, messageID)
+
+	case data == "admin_menu":
+		b.sendAdminMenu(chatID, userID, messageID)
+
+	case data == "manage_users":
+		b.showBarrierSelection(chatID, userID, messageID, "users")
+
+	case data == "manage_admins":
+		b.showBarrierSelection(chatID, userID, messageID, "admins")
+
+	case data == "manage_barriers":
+		b.showManageBarriers(chatID, userID, messageID)
+
+	case data == "show_web_link":
+		b.showWebLink(chatID, userID, messageID)
+
+	case data == "gen_anon_link":
+		b.showBarrierSelection(chatID, userID, messageID, "anon")
+
+	case strings.HasPrefix(data, "sel_anon_"):
+		barrierID := strings.TrimPrefix(data, "sel_anon_")
+		b.handleGenerateAnonymousLink(chatID, userID, messageID, barrierID)
+
+	// --- УПРАВЛЕНИЕ ШЛАГБАУМОМ ---
+	case strings.HasPrefix(data, "open_"):
+		phone := strings.TrimPrefix(data, "open_")
+		b.handleOpenBarrier(chatID, messageID, userID, query.From.UserName, phone)
+
+	// --- АДМИН-ПАНЕЛЬ ---
+	case strings.HasPrefix(data, "sel_users_"):
+		barrierID := strings.TrimPrefix(data, "sel_users_")
+		b.showUserManagement(chatID, userID, messageID, barrierID)
+
+	case strings.HasPrefix(data, "sel_admins_"):
+		barrierID := strings.TrimPrefix(data, "sel_admins_")
+		b.showAdminManagement(chatID, userID, messageID, barrierID)
+
+	case strings.HasPrefix(data, "add_user_"):
+		barrierID := strings.TrimPrefix(data, "add_user_")
+		// RBAC Guard
+		if !b.store.IsBarrierAdmin(userID, barrierID) {
+			b.showError(chatID, messageID, "❌ Ошибка доступа: требуются права администратора шлагбаума.")
+			return
+		}
+		b.sessions.Store(userID, Session{State: StateWaitingUserID, BarrierID: barrierID, LastMenuID: messageID})
+		b.editMessageWithBack(chatID, messageID, "👤 Введите Telegram username (с @) или user_id пользователя:", "sel_users_"+barrierID)
+
+	case strings.HasPrefix(data, "add_admin_"):
+		barrierID := strings.TrimPrefix(data, "add_admin_")
+		// RBAC Guard
+		if !b.store.IsBarrierAdmin(userID, barrierID) {
+			b.showError(chatID, messageID, "❌ Ошибка доступа: требуются права администратора шлагбаума.")
+			return
+		}
+		b.sessions.Store(userID, Session{State: StateWaitingAdminID, BarrierID: barrierID, LastMenuID: messageID})
+		b.editMessageWithBack(chatID, messageID, "👮 Введите Telegram username или user_id для нового администратора:", "sel_admins_"+barrierID)
+
+	case strings.HasPrefix(data, "sel_guest_"):
+		barrierID := strings.TrimPrefix(data, "sel_guest_")
+		// Проверка прав на выдачу гостевого доступа
+		if !b.store.CanGrantGuestAccess(userID, barrierID) {
+			b.showError(chatID, messageID, "❌ Вы не можете выдавать гостевой доступ к этому шлагбауму.")
+			return
+		}
+		b.sessions.Store(userID, Session{State: StateWaitingGuestID, BarrierID: barrierID, LastMenuID: messageID})
+		b.showGuestInputMenu(chatID, messageID, barrierID)
+
+	case strings.HasPrefix(data, "exp_"):
+		parts := strings.Split(data, "_")
+		if len(parts) == 2 {
+			durationStr := parts[1]
+			b.handleExpirationSelection(chatID, userID, messageID, durationStr)
+		}
+
+	case strings.HasPrefix(data, "rem_user_"):
+		parts := strings.Split(data, "_")
+		if len(parts) == 4 {
+			barrierID := parts[2]
+			targetID, _ := strconv.ParseInt(parts[3], 10, 64)
+			b.confirmRemoveUser(chatID, userID, messageID, barrierID, targetID)
+		}
+
+	case strings.HasPrefix(data, "confirm_rem_user_"):
+		parts := strings.Split(data, "_")
+		if len(parts) == 5 {
+			barrierID := parts[3]
+			targetID, _ := strconv.ParseInt(parts[4], 10, 64)
+			b.executeRemoveUser(chatID, userID, messageID, barrierID, targetID)
+		}
+
+	case strings.HasPrefix(data, "rem_admin_"):
+		parts := strings.Split(data, "_")
+		if len(parts) == 4 {
+			barrierID := parts[2]
+			targetID, _ := strconv.ParseInt(parts[3], 10, 64)
+			b.confirmRemoveAdmin(chatID, userID, messageID, barrierID, targetID)
+		}
+
+	case strings.HasPrefix(data, "confirm_rem_admin_"):
+		parts := strings.Split(data, "_")
+		if len(parts) == 5 {
+			barrierID := parts[3]
+			targetID, _ := strconv.ParseInt(parts[4], 10, 64)
+			b.executeRemoveAdmin(chatID, userID, messageID, barrierID, targetID)
+		}
+
+	case data == "add_barrier_btn":
+		if !b.store.IsSuperAdmin(userID) {
+			b.showError(chatID, messageID, "❌ Только супер-администратор может добавлять шлагбаумы.")
+			return
+		}
+		b.sessions.Store(userID, Session{State: StateWaitingBarrierName, LastMenuID: messageID})
+		b.editMessageWithBack(chatID, messageID, "🚧 Введите название шлагбаума:", "manage_barriers")
+
+	case data == "view_audit_log":
+		b.showAuditLogs(chatID, messageID)
+	}
+}
+
+func (b *Bot) handleOpenBarrier(chatID int64, messageID int, userID int64, username string, phone string) {
+	if !b.store.CanOpen(userID, phone) {
+		b.showError(chatID, messageID, "❌ Доступ запрещен или срок действия истек.")
+		return
+	}
+
+	err := b.OpenBarrierInternal(phone, userID, username)
+	if err != nil {
+		// If error is from TryLock or cooldown, we might want to show it.
+		// OpenBarrierInternal currently returns errors for those.
+		if err.Error() == "шлагбаум уже открывается" {
+			b.editMessage(chatID, messageID, "⏳ Шлагбаум уже открывается другим пользователем...")
+			return
+		}
+		if err.Error() == "подождите немного" {
+			// Calculate remaining time? For now keep it simple.
+			b.editMessage(chatID, messageID, "⏳ Подождите немного...")
+			return
+		}
+	}
+
+	// Update Telegram UI based on current status (which was updated by OpenBarrierInternal)
+	b.showBarrierControl(chatID, userID, messageID, phone)
+
+	// Since OpenBarrierInternal is synchronous for the SIP call, we can update UI after it returns.
+	// But it also has a goroutine to return to Online status.
+	// We might need to listen to status changes to update TG UI in real-time if we want it perfect,
+	// but for now, updating after the call and then once more (maybe via a callback) is fine.
+}
+
+func (b *Bot) showBarrierList(chatID int64, userID int64, messageID int) {
+	barriers := b.store.GetUserBarriers(userID)
+
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, br := range barriers {
+		status, _ := b.barrierStatuses.LoadOrStore(br.Phone, config.StatusOnline)
+		statusEmoji := "🟢"
+		if status == config.StatusOffline {
+			statusEmoji = "🔴"
+		} else if status == config.StatusOpening {
+			statusEmoji = "⏳"
+		} else if status == config.StatusError {
+			statusEmoji = "❌"
+		}
+
+		btn := tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s %s", statusEmoji, br.Name), "ctrl_"+br.Phone)
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("❓ Запросить доступ", "request_access_list"),
+	))
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "main_menu"),
+	))
+
+	msg := tgbotapi.NewEditMessageText(chatID, messageID, "🚧 Выберите шлагбаум:")
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+	msg.ReplyMarkup = &kb
+	b.api.Send(msg)
+}
+
+func (b *Bot) showRequestBarrierList(chatID int64, userID int64, messageID int) {
+	barriers := b.store.GetBarriers()
+	var rows [][]tgbotapi.InlineKeyboardButton
+
+	// Show barriers user DOES NOT have access to
+	hasAccess := make(map[string]bool)
+	for _, b := range b.store.GetUserBarriers(userID) {
+		hasAccess[b.Phone] = true
+	}
+
+	for _, br := range barriers {
+		if !hasAccess[br.Phone] {
+			btn := tgbotapi.NewInlineKeyboardButtonData(br.Name, "req_bar_"+br.Phone)
+			rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+		}
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "barrier_list"),
+	))
+
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, "❓ Выберите шлагбаум для запроса доступа:")
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) showRequestAdminList(chatID int64, userID int64, messageID int, barrierID string) {
+	admins := b.store.GetBarrierAdmins(barrierID)
+	var rows [][]tgbotapi.InlineKeyboardButton
+
+	for _, a := range admins {
+		u, ok := b.store.GetUser(a.UserID)
+		name := fmt.Sprintf("ID: %d", a.UserID)
+		if ok {
+			name = u.FullName
+		}
+		btn := tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("👮 %s", name), fmt.Sprintf("req_send_%s_%d", barrierID, a.UserID))
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "request_access_list"),
+	))
+
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, "Выберите администратора для отправки запроса:")
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) handleSendAccessRequest(chatID int64, userID int64, messageID int, barrierID string, adminID int64) {
+	user, _ := b.store.GetUser(userID)
+	request := config.AccessRequest{
+		UserID:    userID,
+		BarrierID: barrierID,
+		AdminID:   adminID,
+		Status:    "PENDING",
+	}
+
+	err := b.store.AddAccessRequest(&request)
+	if err != nil {
+		b.showError(chatID, messageID, "❌ Ошибка отправки запроса.")
+		return
+	}
+
+	// Notify Admin
+	barrierName := barrierID
+	for _, br := range b.store.GetBarriers() {
+		if br.Phone == barrierID {
+			barrierName = br.Name
+			break
+		}
+	}
+
+	userDisplay := user.FullName
+	if userDisplay == "" {
+		userDisplay = fmt.Sprintf("ID: %d", userID)
+	}
+	if user.Username != "" {
+		userDisplay += fmt.Sprintf(" (@%s)", user.Username)
+	}
+
+	adminMsg := tgbotapi.NewMessage(adminID, fmt.Sprintf("🔔 Новый запрос доступа!\nПользователь: %s\nШлагбаум: %s", userDisplay, barrierName))
+	adminMsg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("✅ Гость (24ч)", "appr_guest_"+request.ID),
+			tgbotapi.NewInlineKeyboardButtonData("✅ Пользователь", "appr_user_"+request.ID),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("❌ Отклонить", "rej_req_"+request.ID),
+		),
+	)
+	b.api.Send(adminMsg)
+
+	b.editMessageWithBack(chatID, messageID, "✅ Запрос успешно отправлен администратору.", "barrier_list")
+}
+
+func (b *Bot) handleApproveUserRequest(chatID int64, userID int64, messageID int, requestID string) {
+	req, ok := b.store.GetAccessRequest(requestID)
+	if !ok {
+		b.showError(chatID, messageID, "Запрос не найден.")
+		return
+	}
+
+	// Fetch user info to keep session complete
+	user, _ := b.store.GetUser(req.UserID)
+
+	// Set session to handle duration selection
+	b.sessions.Store(userID, Session{
+		State:      StateWaitingExpiration,
+		BarrierID:  req.BarrierID,
+		TargetID:   req.UserID,
+		TargetUser: user.Username,
+		TargetName: user.FullName,
+		RequestID:  requestID,
+		LastMenuID: messageID,
+	})
+
+	b.showExpirationMenuSPA(chatID, messageID, req.BarrierID)
+}
+
+func (b *Bot) handleApproveRequest(chatID int64, userID int64, messageID int, requestID string, accType config.AccessType) {
+	req, ok := b.store.GetAccessRequest(requestID)
+	if !ok {
+		b.showError(chatID, messageID, "Запрос не найден.")
+		return
+	}
+
+	if !b.store.IsBarrierAdmin(userID, req.BarrierID) {
+		b.showError(chatID, messageID, "❌ Нет прав.")
+		return
+	}
+
+	user, _ := b.store.GetUser(req.UserID)
+	admin, _ := b.store.GetUser(userID)
+
+	expiresAt := time.Now().Add(24 * time.Hour)
+	err := b.store.GrantAccess(userID, req.UserID, req.BarrierID, expiresAt, accType)
+	if err != nil {
+		b.showError(chatID, messageID, "❌ Ошибка при одобрении.")
+		return
+	}
+
+	b.store.UpdateAccessRequestStatus(requestID, "APPROVED")
+
+	barrierName := req.BarrierID
+	for _, br := range b.store.GetBarriers() {
+		if br.Phone == req.BarrierID {
+			barrierName = br.Name
+			break
+		}
+	}
+
+	userDisplay := user.FullName
+	if userDisplay == "" {
+		userDisplay = fmt.Sprintf("ID: %d", req.UserID)
+	}
+	if user.Username != "" {
+		userDisplay += fmt.Sprintf(" (@%s)", user.Username)
+	}
+
+	adminDisplay := admin.FullName
+	if adminDisplay == "" {
+		adminDisplay = fmt.Sprintf("ID: %d", userID)
+	}
+
+	text := fmt.Sprintf("✅ Запрос одобрен.\n\nАдминистратор: %s\nПользователь: %s\nТип: Гость (24ч)\nШлагбаум: %s", adminDisplay, userDisplay, barrierName)
+	b.editMessageWithBack(chatID, messageID, text, "main_menu")
+
+	// Notify User with a button to go to main menu
+	userMsg := tgbotapi.NewMessage(req.UserID, fmt.Sprintf("✅ Ваш запрос доступа к шлагбауму \"%s\" одобрен администратором %s (на 24 часа)!", barrierName, adminDisplay))
+	userKb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📱 В главное меню", "main_menu"),
+		),
+	)
+	userMsg.ReplyMarkup = &userKb
+	b.api.Send(userMsg)
+}
+
+func (b *Bot) handleRejectRequest(chatID int64, userID int64, messageID int, requestID string) {
+	req, ok := b.store.GetAccessRequest(requestID)
+	if !ok {
+		return
+	}
+	b.store.UpdateAccessRequestStatus(requestID, "REJECTED")
+	b.editMessageWithBack(chatID, messageID, "❌ Запрос отклонен.", "main_menu")
+
+	userMsg := tgbotapi.NewMessage(req.UserID, "❌ Ваш запрос доступа был отклонен администратором.")
+	userKb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📱 В главное меню", "main_menu"),
+		),
+	)
+	userMsg.ReplyMarkup = &userKb
+	b.api.Send(userMsg)
+}
+
+func (b *Bot) showBarrierControl(chatID int64, userID int64, messageID int, phone string) {
+	barriers := b.store.GetBarriers()
+	var br *config.Barrier
+	for _, b := range barriers {
+		if b.Phone == phone {
+			br = &b
+			break
+		}
+	}
+
+	if br == nil {
+		b.showError(chatID, messageID, "Шлагбаум не найден.")
+		return
+	}
+
+	status, _ := b.barrierStatuses.Load(phone)
+	log, _ := b.barrierLogs.Load(phone)
+
+	statusText := "🟢 Готов"
+	if status == config.StatusOpening {
+		statusText = "⏳ Открывается..."
+	} else if status == config.StatusOpened {
+		statusText = "✅ Открыто"
+	} else if status == config.StatusError {
+		statusText = "❌ Ошибка"
+	}
+
+	var text strings.Builder
+	text.WriteString(fmt.Sprintf("🚧 Шлагбаум: %s\n", br.Name))
+	text.WriteString(fmt.Sprintf("Статус: %s\n", statusText))
+	if log != nil {
+		text.WriteString(fmt.Sprintf("\n%s", log))
+	}
+
+	var rows [][]tgbotapi.InlineKeyboardButton
+	if status != config.StatusOpening {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔓 Открыть", "open_"+phone),
+		))
+
+		// Access control for guest features
+		if b.store.CanGrantGuestAccess(userID, phone) {
+			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("👤 Гостевой доступ", "guest_flow_"+phone),
+			))
+		}
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "barrier_list"),
+	))
+
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text.String())
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) sendAdminMenu(chatID int64, userID int64, messageID int) {
+	if !b.store.IsSuperAdmin(userID) {
+		isAdmin := false
+		for _, br := range b.store.GetBarriers() {
+			if b.store.IsBarrierAdmin(userID, br.Phone) {
+				isAdmin = true
+				break
+			}
+		}
+		if !isAdmin {
+			b.showError(chatID, messageID, "❌ Доступ запрещен.")
+			return
+		}
+	}
+
+	text := "🛠 Администрирование\nВыберите действие:"
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("👥 Пользователи", "manage_users"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("👮 Админы", "manage_admins"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔗 Гостевая ссылка (24ч)", "gen_anon_link"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📜 Лог действий", "view_audit_log"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "main_menu"),
+		),
+	)
+
+	if messageID > 0 {
+		edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+		edit.ReplyMarkup = &keyboard
+		b.api.Send(edit)
+	} else {
+		msg := tgbotapi.NewMessage(chatID, text)
+		msg.ReplyMarkup = keyboard
+		b.api.Send(msg)
+	}
+}
+
+func (b *Bot) showBarrierSelection(chatID int64, userID int64, messageID int, mode string) {
+	barriers := b.store.GetBarriers()
+	var rows [][]tgbotapi.InlineKeyboardButton
+
+	for _, br := range barriers {
+		if b.store.IsBarrierAdmin(userID, br.Phone) {
+			btn := tgbotapi.NewInlineKeyboardButtonData(br.Name, "sel_"+mode+"_"+br.Phone)
+			rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+		}
+	}
+
+	if len(rows) == 0 {
+		b.showError(chatID, messageID, "Вы не управляете шлагбаумами.")
+		return
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "admin_menu"),
+	))
+
+	msg := tgbotapi.NewEditMessageText(chatID, messageID, "Выберите шлагбаум:")
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+	msg.ReplyMarkup = &kb
+	b.api.Send(msg)
+}
+
+func (b *Bot) showUserManagement(chatID int64, userID int64, messageID int, barrierID string) {
+	// RBAC Guard
+	if !b.store.IsBarrierAdmin(userID, barrierID) {
+		b.showError(chatID, messageID, "❌ У вас нет прав администратора для этого шлагбаума.")
+		return
+	}
+
+	accesses := b.store.GetBarrierUsers(barrierID)
+	text := fmt.Sprintf("👥 Пользователи для шлагбаума: %s", barrierID)
+
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, a := range accesses {
+		u, ok := b.store.GetUser(a.UserID)
+		name := fmt.Sprintf("ID: %d", a.UserID)
+		if ok {
+			name = fmt.Sprintf("%s (@%s)", u.FullName, u.Username)
+		}
+		expiresStr := "Бессрочно"
+		if !a.ExpiresAt.IsZero() {
+			if a.ExpiresAt.Before(time.Now()) {
+				expiresStr = "Истек"
+			} else {
+				expiresStr = time.Until(a.ExpiresAt).Round(time.Minute).String()
+			}
+		}
+		btn := tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s (%s) 🗑", name, expiresStr), fmt.Sprintf("rem_user_%s_%d", barrierID, a.UserID))
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("➕ Добавить пользователя", "add_user_"+barrierID),
+	))
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "manage_users"),
+	))
+
+	msg := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+	msg.ReplyMarkup = &kb
+	b.api.Send(msg)
+}
+
+func (b *Bot) showAdminManagement(chatID int64, userID int64, messageID int, barrierID string) {
+	// RBAC Guard
+	if !b.store.IsBarrierAdmin(userID, barrierID) {
+		b.showError(chatID, messageID, "❌ У вас нет прав администратора для этого шлагбаума.")
+		return
+	}
+
+	admins := b.store.GetBarrierAdmins(barrierID)
+	text := fmt.Sprintf("👮 Администраторы для шлагбаума: %s", barrierID)
+
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, a := range admins {
+		u, ok := b.store.GetUser(a.UserID)
+		name := fmt.Sprintf("ID: %d", a.UserID)
+		if ok {
+			name = fmt.Sprintf("%s (@%s)", u.FullName, u.Username)
+		}
+		btn := tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s (%s) 🗑", name, a.Role), fmt.Sprintf("rem_admin_%s_%d", barrierID, a.UserID))
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("➕ Добавить админа", "add_admin_"+barrierID),
+	))
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "manage_admins"),
+	))
+
+	msg := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+	msg.ReplyMarkup = &kb
+	b.api.Send(msg)
+}
+
+func (b *Bot) showManageBarriers(chatID int64, userID int64, messageID int) {
+	if !b.store.IsSuperAdmin(userID) {
+		b.showError(chatID, messageID, "❌ Доступ запрещен.")
+		return
+	}
+
+	barriers := b.store.GetBarriers()
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, br := range barriers {
+		btn := tgbotapi.NewInlineKeyboardButtonData(br.Name+" ("+br.Phone+")", "ctrl_"+br.Phone)
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("➕ Добавить шлагбаум", "add_barrier_btn"),
+	))
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "main_menu"),
+	))
+
+	msg := tgbotapi.NewEditMessageText(chatID, messageID, "🚧 Управление шлагбаумами:")
+	kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+	msg.ReplyMarkup = &kb
+	b.api.Send(msg)
+}
+
+func (b *Bot) startAddBarrier(chatID int64, userID int64) {
+	if !b.store.IsSuperAdmin(userID) {
+		b.api.Send(tgbotapi.NewMessage(chatID, "❌ Только Super Admins могут добавлять шлагбаумы."))
+		return
+	}
+	msg, _ := b.api.Send(tgbotapi.NewMessage(chatID, "🚧 Введите название шлагбаума:"))
+	b.editMessageWithBack(chatID, msg.MessageID, "🚧 Введите название шлагбаума:", "manage_barriers")
+	b.sessions.Store(userID, Session{State: StateWaitingBarrierName, LastMenuID: msg.MessageID})
+}
+
+func (b *Bot) startAddUser(chatID int64, userID int64) {
+	b.showBarrierSelection(chatID, userID, 0, "users")
+}
+
+func (b *Bot) startAddAdmin(chatID int64, userID int64) {
+	b.showBarrierSelection(chatID, userID, 0, "admins")
+}
+
+func (b *Bot) startRemoveUser(chatID int64, userID int64) {
+	b.showBarrierSelection(chatID, userID, 0, "users")
+}
+
+func (b *Bot) startRemoveAdmin(chatID int64, userID int64) {
+	b.showBarrierSelection(chatID, userID, 0, "admins")
+}
+
+func (b *Bot) startGuestAccess(chatID int64, userID int64, messageID int) {
+	barriers := b.store.GetBarriers()
+	var eligibleBarriers []config.Barrier
+	for _, br := range barriers {
+		if b.store.CanGrantGuestAccess(userID, br.Phone) {
+			eligibleBarriers = append(eligibleBarriers, br)
+		}
+	}
+
+	if len(eligibleBarriers) == 0 {
+		b.showError(chatID, messageID, "У вас нет прав для выдачи гостевого доступа ни к одному шлагбауму.")
+		return
+	}
+
+	var rows [][]tgbotapi.InlineKeyboardButton
+	for _, br := range eligibleBarriers {
+		btn := tgbotapi.NewInlineKeyboardButtonData(br.Name, "sel_guest_"+br.Phone)
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(btn))
+	}
+
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "main_menu"),
+	))
+
+	text := "Выберите шлагбаум для гостевого доступа (24ч):"
+	if messageID > 0 {
+		msg := tgbotapi.NewEditMessageText(chatID, messageID, text)
+		kb := tgbotapi.NewInlineKeyboardMarkup(rows...)
+		msg.ReplyMarkup = &kb
+		b.api.Send(msg)
+	} else {
+		msg := tgbotapi.NewMessage(chatID, text)
+		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
+		b.api.Send(msg)
+	}
+}
+
+func (b *Bot) showGuestFlowMenu(chatID int64, userID int64, messageID int, phone string) {
+	barriers := b.store.GetBarriers()
+	var br *config.Barrier
+	for _, b := range barriers {
+		if b.Phone == phone {
+			br = &b
+			break
+		}
+	}
+
+	if br == nil {
+		b.showError(chatID, messageID, "Шлагбаум не найден.")
+		return
+	}
+
+	text := fmt.Sprintf("👤 Гостевой доступ: %s\nВыберите способ предоставления доступа:", br.Name)
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("➕ Добавить в Telegram", "sel_guest_"+phone),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔗 Создать гостевую ссылку", "gen_web_link_"+phone),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "ctrl_"+phone),
+		),
+	)
+
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) showGuestInputMenu(chatID int64, messageID int, phone string) {
+	text := "👤 Введите Telegram username (с @) или user_id гостя:\n\nИли нажмите кнопку ниже, чтобы быстро создать веб-ссылку."
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔗 Создать ссылку", "gen_web_link_"+phone),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "guest_flow_"+phone),
+		),
+	)
+
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) handleStateInput(msg *tgbotapi.Message, sess Session) {
+	userID := msg.From.ID
+
+	// Handle Contact
+	if msg.Contact != nil {
+		contact := msg.Contact
+		firstName := contact.FirstName
+		lastName := contact.LastName
+		fullName := strings.TrimSpace(firstName + " " + lastName)
+
+		// Update target info in session
+		sess.TargetID = contact.UserID
+		sess.TargetUser = "" // Contact doesn't have username
+		sess.TargetName = fullName
+
+		// If we are waiting for ID, we can proceed to next step
+		if sess.State == StateWaitingUserID || sess.State == StateWaitingAdminID || sess.State == StateWaitingGuestID {
+			if sess.State == StateWaitingGuestID {
+				sess.State = StateWaitingGuestName // Or skip to confirm if we already have name
+				// Let's keep it simple and skip to confirmation since we have name from contact
+				b.confirmAddGuest(msg.Chat.ID, userID, sess)
+				b.sessions.Delete(userID)
+				return
+			} else if sess.State == StateWaitingUserID {
+				sess.State = StateWaitingExpiration
+				b.showExpirationMenuSPA(msg.Chat.ID, sess.LastMenuID, sess.BarrierID)
+			} else {
+				b.confirmAddAdminSPA(msg.Chat.ID, userID, sess)
+			}
+			b.sessions.Store(userID, sess)
+			return
+		}
+	}
+
+	text := msg.Text
+
+	deleteMsg := tgbotapi.NewDeleteMessage(msg.Chat.ID, msg.MessageID)
+	b.api.Send(deleteMsg)
+
+	switch sess.State {
+	case StateWaitingBarrierName:
+		sess.TargetName = text
+		sess.State = StateWaitingBarrierPhone
+		b.sessions.Store(userID, sess)
+		b.editMessageWithBack(msg.Chat.ID, sess.LastMenuID, "📞 Введите номер телефона шлагбаума:", "manage_barriers")
+
+	case StateWaitingBarrierPhone:
+		err := b.store.AddBarrier(text, sess.TargetName)
+		if err != nil {
+			b.showError(msg.Chat.ID, sess.LastMenuID, "❌ Ошибка добавления шлагбаума.")
+		} else {
+			b.editMessage(msg.Chat.ID, sess.LastMenuID, fmt.Sprintf("✅ Шлагбаум создан!\nНазвание: %s\nТелефон: %s", sess.TargetName, text))
+			b.store.AddAdminLog(config.AdminLog{
+				Timestamp: time.Now(),
+				AdminID:   userID,
+				Action:    "Создал шлагбаум",
+				Target:    sess.TargetName,
+				Barrier:   text,
+			})
+			go func() {
+				time.Sleep(2 * time.Second)
+				b.showManageBarriers(msg.Chat.ID, userID, sess.LastMenuID)
+			}()
+		}
+		b.sessions.Delete(userID)
+
+	case StateWaitingUserID, StateWaitingAdminID, StateWaitingGuestID:
+		var targetID int64
+		var targetUser string
+
+		if strings.HasPrefix(text, "@") {
+			targetUser = text[1:]
+			u, ok := b.store.GetUserByUsername(targetUser)
+			if ok {
+				targetID = u.TelegramID
+			}
+		} else {
+			id, err := strconv.ParseInt(text, 10, 64)
+			if err == nil {
+				targetID = id
+				u, ok := b.store.GetUser(id)
+				if ok {
+					targetUser = u.Username
+				}
+			}
+		}
+
+		if targetID == 0 && targetUser == "" {
+			var back string
+			if sess.State == StateWaitingGuestID {
+				back = "guest_access_menu"
+			} else if sess.State == StateWaitingUserID {
+				back = "sel_users_" + sess.BarrierID
+			} else {
+				back = "sel_admins_" + sess.BarrierID
+			}
+			b.editMessageWithBack(msg.Chat.ID, sess.LastMenuID, "Неверный формат. Введите @username или user_id:", back)
+			return
+		}
+
+		sess.TargetID = targetID
+		sess.TargetUser = targetUser
+
+		if sess.State == StateWaitingGuestID {
+			sess.State = StateWaitingGuestName
+			b.editMessageWithBack(msg.Chat.ID, sess.LastMenuID, "👤 Введите ФИО гостя:", "guest_access_menu")
+		} else if sess.State == StateWaitingUserID {
+			sess.State = StateWaitingFullName
+			b.editMessageWithBack(msg.Chat.ID, sess.LastMenuID, "👤 Введите ФИО пользователя:", "sel_users_"+sess.BarrierID)
+		} else {
+			sess.State = StateWaitingAdminName
+			b.editMessageWithBack(msg.Chat.ID, sess.LastMenuID, "👮 Введите ФИО админа:", "sel_admins_"+sess.BarrierID)
+		}
+		b.sessions.Store(userID, sess)
+
+	case StateWaitingGuestName:
+		sess.TargetName = text
+		b.confirmAddGuest(msg.Chat.ID, userID, sess)
+		b.sessions.Delete(userID)
+
+	case StateWaitingFullName, StateWaitingAdminName:
+		sess.TargetName = text
+		if sess.State == StateWaitingFullName {
+			sess.State = StateWaitingExpiration
+			b.showExpirationMenuSPA(msg.Chat.ID, sess.LastMenuID, sess.BarrierID)
+		} else {
+			b.confirmAddAdminSPA(msg.Chat.ID, userID, sess)
+		}
+		b.sessions.Store(userID, sess)
+	}
+}
+
+func (b *Bot) confirmAddGuest(chatID int64, userID int64, sess Session) {
+	b.store.UpsertUser(config.User{
+		TelegramID: sess.TargetID,
+		Username:   sess.TargetUser,
+		FullName:   sess.TargetName,
+	})
+
+	expiresAt := time.Now().Add(24 * time.Hour)
+	err := b.store.GrantAccess(userID, sess.TargetID, sess.BarrierID, expiresAt, config.AccessTypeGuest)
+	if err != nil {
+		b.showError(chatID, sess.LastMenuID, "❌ Ошибка добавления гостя.")
+	} else {
+		text := fmt.Sprintf("✅ Гость добавлен!\nИмя: %s\nTelegram: @%s\nСрок: 24 часа", sess.TargetName, sess.TargetUser)
+		b.editMessageWithBack(chatID, sess.LastMenuID, text, "main_menu")
+		b.store.AddAdminLog(config.AdminLog{
+			Timestamp: time.Now(),
+			AdminID:   userID,
+			Action:    "Добавил гостя",
+			Target:    sess.TargetName,
+			Barrier:   sess.BarrierID,
+			Details:   "Срок 24ч",
+		})
+		go func() {
+			time.Sleep(2 * time.Second)
+			b.sendMainMenu(chatID, userID, sess.LastMenuID)
+		}()
+	}
+}
+
+func (b *Bot) showExpirationMenuSPA(chatID int64, messageID int, barrierID string) {
+	msg := tgbotapi.NewEditMessageText(chatID, messageID, "🗓 Выберите срок действия доступа:")
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("1 День", "exp_1d"),
+			tgbotapi.NewInlineKeyboardButtonData("3 Дня", "exp_3d"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("1 Неделя", "exp_1w"),
+			tgbotapi.NewInlineKeyboardButtonData("2 Недели", "exp_2w"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("1 Месяц", "exp_1m"),
+			tgbotapi.NewInlineKeyboardButtonData("Бессрочно", "exp_perm"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "sel_users_"+barrierID),
+		),
+	)
+	msg.ReplyMarkup = &keyboard
+	b.api.Send(msg)
+}
+
+func (b *Bot) handleExpirationSelection(chatID int64, userID int64, messageID int, durationStr string) {
+	sessRaw, ok := b.sessions.Load(userID)
+	if !ok {
+		return
+	}
+	sess := sessRaw.(Session)
+
+	// RBAC Guard
+	if !b.store.IsBarrierAdmin(userID, sess.BarrierID) {
+		b.showError(chatID, messageID, "❌ Ошибка доступа: требуются права администратора шлагбаума.")
+		return
+	}
+
+	var expiresAt time.Time
+	switch durationStr {
+	case "1d":
+		expiresAt = time.Now().AddDate(0, 0, 1)
+	case "3d":
+		expiresAt = time.Now().AddDate(0, 0, 3)
+	case "1w":
+		expiresAt = time.Now().AddDate(0, 0, 7)
+	case "2w":
+		expiresAt = time.Now().AddDate(0, 0, 14)
+	case "1m":
+		expiresAt = time.Now().AddDate(0, 1, 0)
+	case "perm":
+		expiresAt = time.Time{}
+	}
+
+	b.store.UpsertUser(config.User{
+		TelegramID: sess.TargetID,
+		Username:   sess.TargetUser,
+		FullName:   sess.TargetName,
+	})
+
+	err := b.store.GrantAccess(userID, sess.TargetID, sess.BarrierID, expiresAt, config.AccessTypeUser)
+	if err != nil {
+		b.showError(chatID, messageID, "❌ Ошибка добавления пользователя.")
+	} else {
+		expireText := durationStr
+		if durationStr == "perm" {
+			expireText = "Бессрочно"
+		}
+
+		barrierName := sess.BarrierID
+		for _, br := range b.store.GetBarriers() {
+			if br.Phone == sess.BarrierID {
+				barrierName = br.Name
+				break
+			}
+		}
+
+		barrierDisplay := sess.TargetName
+		if barrierDisplay == "" {
+			barrierDisplay = fmt.Sprintf("ID: %d", sess.TargetID)
+		}
+		if sess.TargetUser != "" {
+			barrierDisplay += fmt.Sprintf(" (@%s)", sess.TargetUser)
+		}
+
+		text := fmt.Sprintf("✅ Пользователь добавлен!\nИмя: %s\nСрок: %s\nШлагбаум: %s", barrierDisplay, expireText, barrierName)
+		b.editMessageWithBack(chatID, messageID, text, "main_menu")
+
+		if sess.RequestID != "" {
+			b.store.UpdateAccessRequestStatus(sess.RequestID, "APPROVED")
+			admin, _ := b.store.GetUser(userID)
+			adminDisplay := admin.FullName
+			if adminDisplay == "" {
+				adminDisplay = fmt.Sprintf("ID: %d", userID)
+			}
+			userMsg := tgbotapi.NewMessage(sess.TargetID, fmt.Sprintf("✅ Ваш запрос доступа к шлагбауму \"%s\" одобрен администратором %s! Теперь вы можете открывать шлагбаум.", barrierName, adminDisplay))
+			userKb := tgbotapi.NewInlineKeyboardMarkup(
+				tgbotapi.NewInlineKeyboardRow(
+					tgbotapi.NewInlineKeyboardButtonData("📱 В главное меню", "main_menu"),
+				),
+			)
+			userMsg.ReplyMarkup = &userKb
+			b.api.Send(userMsg)
+		}
+
+		b.store.AddAdminLog(config.AdminLog{
+			Timestamp: time.Now(),
+			AdminID:   userID,
+			Action:    "Добавил пользователя",
+			Target:    sess.TargetName,
+			Barrier:   sess.BarrierID,
+			Details:   fmt.Sprintf("До: %v", expiresAt),
+		})
+		go func() {
+			time.Sleep(2 * time.Second)
+			b.showUserManagement(chatID, userID, messageID, sess.BarrierID)
+		}()
+	}
+	b.sessions.Delete(userID)
+}
+
+func (b *Bot) confirmAddAdminSPA(chatID int64, userID int64, sess Session) {
+	// RBAC Guard
+	if !b.store.IsBarrierAdmin(userID, sess.BarrierID) {
+		b.showError(chatID, sess.LastMenuID, "❌ Ошибка доступа: требуются права администратора шлагбаума.")
+		return
+	}
+
+	b.store.UpsertUser(config.User{
+		TelegramID: sess.TargetID,
+		Username:   sess.TargetUser,
+		FullName:   sess.TargetName,
+	})
+
+	err := b.store.AddAdmin(userID, sess.TargetID, sess.BarrierID, config.RoleBarrierAdmin)
+	if err != nil {
+		b.showError(chatID, sess.LastMenuID, "❌ Ошибка добавления администратора.")
+	} else {
+		text := fmt.Sprintf("✅ Администратор добавлен!\nИмя: %s\nTelegram: @%s\nШлагбаум: %s\nРоль: Админ шлагбаума", sess.TargetName, sess.TargetUser, sess.BarrierID)
+		b.editMessageWithBack(chatID, sess.LastMenuID, text, "main_menu")
+		b.store.AddAdminLog(config.AdminLog{
+			Timestamp: time.Now(),
+			AdminID:   userID,
+			Action:    "Добавил админа",
+			Target:    sess.TargetName,
+			Barrier:   sess.BarrierID,
+			Details:   "Роль: Админ шлагбаума",
+		})
+		go func() {
+			time.Sleep(2 * time.Second)
+			b.showAdminManagement(chatID, userID, sess.LastMenuID, sess.BarrierID)
+		}()
+	}
+	b.sessions.Delete(userID)
+}
+
+func (b *Bot) confirmRemoveUser(chatID int64, userID int64, messageID int, barrierID string, targetID int64) {
+	// RBAC Guard
+	if !b.store.IsBarrierAdmin(userID, barrierID) {
+		b.showError(chatID, messageID, "❌ Ошибка доступа: требуются права администратора шлагбаума.")
+		return
+	}
+
+	u, ok := b.store.GetUser(targetID)
+	name := fmt.Sprintf("ID: %d", targetID)
+	if ok {
+		name = u.FullName
+	}
+	msg := tgbotapi.NewEditMessageText(chatID, messageID, fmt.Sprintf("❓ Подтвердите удаление пользователя %s?", name))
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🗑 Подтвердить удаление", fmt.Sprintf("confirm_rem_user_%s_%d", barrierID, targetID)),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "sel_users_"+barrierID),
+		),
+	)
+	msg.ReplyMarkup = &keyboard
+	b.api.Send(msg)
+}
+
+func (b *Bot) executeRemoveUser(chatID int64, userID int64, messageID int, barrierID string, targetID int64) {
+	// RBAC Guard
+	if !b.store.IsBarrierAdmin(userID, barrierID) {
+		b.showError(chatID, messageID, "❌ Ошибка доступа: требуются права администратора шлагбаума.")
+		return
+	}
+
+	u, _ := b.store.GetUser(targetID)
+	err := b.store.RevokeAccess(targetID, barrierID)
+	if err != nil {
+		b.showError(chatID, messageID, "❌ Ошибка удаления пользователя.")
+	} else {
+		b.editMessageWithBack(chatID, messageID, "✅ Доступ пользователя отозван.", "main_menu")
+		b.store.AddAdminLog(config.AdminLog{
+			Timestamp: time.Now(),
+			AdminID:   userID,
+			Action:    "Удалил пользователя",
+			Target:    u.FullName,
+			Barrier:   barrierID,
+		})
+		go func() {
+			time.Sleep(2 * time.Second)
+			b.showUserManagement(chatID, userID, messageID, barrierID)
+		}()
+	}
+}
+
+func (b *Bot) confirmRemoveAdmin(chatID int64, userID int64, messageID int, barrierID string, targetID int64) {
+	// RBAC Guard
+	if !b.store.IsBarrierAdmin(userID, barrierID) {
+		b.showError(chatID, messageID, "❌ Ошибка доступа: требуются права администратора шлагбаума.")
+		return
+	}
+
+	u, ok := b.store.GetUser(targetID)
+	name := fmt.Sprintf("ID: %d", targetID)
+	if ok {
+		name = u.FullName
+	}
+	msg := tgbotapi.NewEditMessageText(chatID, messageID, fmt.Sprintf("❓ Подтвердите удаление админа %s?", name))
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🗑 Подтвердить удаление", fmt.Sprintf("confirm_rem_admin_%s_%d", barrierID, targetID)),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "sel_admins_"+barrierID),
+		),
+	)
+	msg.ReplyMarkup = &keyboard
+	b.api.Send(msg)
+}
+
+func (b *Bot) executeRemoveAdmin(chatID int64, userID int64, messageID int, barrierID string, targetID int64) {
+	// RBAC Guard
+	if !b.store.IsBarrierAdmin(userID, barrierID) {
+		b.showError(chatID, messageID, "❌ Ошибка доступа: требуются права администратора шлагбаума.")
+		return
+	}
+
+	u, _ := b.store.GetUser(targetID)
+	err := b.store.RemoveAdmin(targetID, barrierID)
+	if err != nil {
+		b.showError(chatID, messageID, "❌ Ошибка удаления админа.")
+	} else {
+		b.editMessageWithBack(chatID, messageID, "✅ Права администратора отозваны.", "main_menu")
+		b.store.AddAdminLog(config.AdminLog{
+			Timestamp: time.Now(),
+			AdminID:   userID,
+			Action:    "Удалил админа",
+			Target:    u.FullName,
+			Barrier:   barrierID,
+		})
+		go func() {
+			time.Sleep(2 * time.Second)
+			b.showAdminManagement(chatID, userID, messageID, barrierID)
+		}()
+	}
+}
+
+func (b *Bot) showAuditLogs(chatID int64, messageID int) {
+	logs := b.store.GetAdminLogs()
+	if len(logs) == 0 {
+		b.showError(chatID, messageID, "Логи администратора не найдены.")
+		return
+	}
+
+	text := "📜 Последние действия админов:\n\n"
+	start := len(logs) - 10
+	if start < 0 {
+		start = 0
+	}
+	for i := len(logs) - 1; i >= start; i-- {
+		l := logs[i]
+		text += fmt.Sprintf("🕒 %s\nАдмин ID: %d\nДействие: %s\nЦель: %s\nШлагбаум: %s\n\n",
+			l.Timestamp.Format("02.01 15:04"), l.AdminID, l.Action, l.Target, l.Barrier)
+	}
+
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "admin_menu"),
+		),
+	)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) showError(chatID int64, messageID int, text string) {
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "main_menu"),
+		),
+	)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) canGenerateLink(userID int64, barrierID string) bool {
+	if b.store.IsBarrierAdmin(userID, barrierID) {
+		return true
+	}
+
+	cfg := b.store.GetConfig()
+	for _, a := range cfg.Accesses {
+		if a.UserID == userID && a.BarrierID == barrierID {
+			// Only USER or OWNER can generate links
+			if a.Type == config.AccessTypeUser || a.Type == config.AccessTypeOwner {
+				if a.ExpiresAt.IsZero() || a.ExpiresAt.After(time.Now()) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (b *Bot) handleGenerateAnonymousLink(chatID int64, userID int64, messageID int, barrierID string) {
+	if !b.canGenerateLink(userID, barrierID) {
+		b.showError(chatID, messageID, "❌ Ошибка доступа.")
+		return
+	}
+
+	token, err := b.store.AddAnonymousAccess(userID, barrierID)
+	if err != nil {
+		b.showError(chatID, messageID, "❌ Ошибка генерации ссылки.")
+		return
+	}
+
+	cfg := b.store.GetConfig()
+	prefix := cfg.Web.Prefix
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	link := fmt.Sprintf("%s%sindex.html?token=%s", cfg.Web.BaseURL, prefix, token)
+
+	text := fmt.Sprintf("🔗 Гостевая ссылка создана!\n\nОна будет действовать 24 часа и позволяет открыть только выбранный шлагбаум.\n\n[Открыть в браузере](%s)", link)
+
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	edit.ParseMode = "Markdown"
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "ctrl_"+barrierID),
+		),
+	)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) showWebLink(chatID int64, userID int64, messageID int) {
+	user, ok := b.store.GetUser(userID)
+	if !ok || user.WebToken == "" {
+		b.showError(chatID, messageID, "❌ Ошибка: пользователь не найден или токен не сгенерирован.")
+		return
+	}
+
+	cfg := b.store.GetConfig()
+	if !cfg.Web.Enabled {
+		b.showError(chatID, messageID, "❌ Веб-интерфейс отключен в настройках.")
+		return
+	}
+
+	prefix := cfg.Web.Prefix
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	link := fmt.Sprintf("%s%sindex.html?token=%s", cfg.Web.BaseURL, prefix, user.WebToken)
+	text := fmt.Sprintf("🌐 Ваш личный веб-интерфейс:\n\nЭтот интерфейс позволяет открывать доступные вам шлагбаумы через браузер.\n\n[Открыть в браузере](%s)\n\n⚠️ Не передавайте эту ссылку посторонним!", link)
+
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	edit.ParseMode = "Markdown"
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", "main_menu"),
+		),
+	)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) editMessageWithBack(chatID int64, messageID int, text string, backData string) {
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅ Назад", backData),
+		),
+	)
+	if messageID == 0 {
+		msg := tgbotapi.NewMessage(chatID, text)
+		msg.ReplyMarkup = kb
+		b.api.Send(msg)
+		return
+	}
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	edit.ReplyMarkup = &kb
+	b.api.Send(edit)
+}
+
+func (b *Bot) editMessage(chatID int64, messageID int, text string) {
+	if messageID == 0 {
+		msg := tgbotapi.NewMessage(chatID, text)
+		b.api.Send(msg)
+		return
+	}
+	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+	b.api.Send(edit)
+}
+
+== ./internal/bot/bot.go
+package bot
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+
+	"github.com/khaliullov/barrier-bot/internal/config"
+	"github.com/khaliullov/barrier-bot/internal/sip"
+	"github.com/khaliullov/barrier-bot/internal/storage"
+	"github.com/khaliullov/barrier-bot/internal/web"
+)
+
+type UserState string
+
+const (
+	StateNone                UserState = ""
+	StateWaitingUserID       UserState = "WAITING_USER_ID"
+	StateWaitingFullName     UserState = "WAITING_FULL_NAME"
+	StateWaitingExpiration   UserState = "WAITING_EXPIRATION"
+	StateWaitingAdminID      UserState = "WAITING_ADMIN_ID"
+	StateWaitingAdminName    UserState = "WAITING_ADMIN_NAME"
+	StateWaitingBarrierName  UserState = "WAITING_BARRIER_NAME"
+	StateWaitingBarrierPhone UserState = "WAITING_BARRIER_PHONE"
+	StateWaitingGuestID      UserState = "WAITING_GUEST_ID"
+	StateWaitingGuestName    UserState = "WAITING_GUEST_NAME"
+	StateWaitingRequestAdmin UserState = "WAITING_REQUEST_ADMIN"
+)
+
+type Session struct {
+	State      UserState
+	BarrierID  string
+	TargetID   int64
+	TargetUser string
+	TargetName string
+	RequestID  string
+	Role       config.Role
+	LastMenuID int // ID сообщения, которое редактируется
+}
+
+type Bot struct {
+	api       *tgbotapi.BotAPI
+	store     *storage.Store
+	sipClient *sip.Client
+	webServer *web.Server
+
+	cooldowns       sync.Map // barrierPhone -> time.Time
+	sessions        sync.Map // userID -> Session
+	barrierStatuses sync.Map // barrierPhone -> config.BarrierStatus
+	barrierLogs     sync.Map // barrierPhone -> last action details (string)
+	openingMu       sync.Map // barrierPhone -> *sync.Mutex (для предотвращения одновременных открытий)
+}
+
+func NewBot(token string, store *storage.Store, sipClient *sip.Client, forceIPv6 bool, webServer *web.Server) (*Bot, error) {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if forceIPv6 {
+				return dialer.DialContext(ctx, "tcp6", addr)
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	// Robust HTTP Client Configuration
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   time.Minute * 2, // Slightly more than the long-polling timeout
+	}
+
+	api, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, client)
+	if err != nil {
+		return nil, fmt.Errorf("ошибка создания bot api: %w", err)
+	}
+
+	b := &Bot{
+		api:       api,
+		store:     store,
+		sipClient: sipClient,
+		webServer: webServer,
+	}
+
+	// Инициализация статусов
+	for _, br := range b.store.GetBarriers() {
+		b.barrierStatuses.Store(br.Phone, config.StatusOnline)
+
+		// Restore last status from logs
+		logs := b.store.GetLogs(br.Phone)
+		if len(logs) > 0 {
+			lastEntry := logs[len(logs)-1]
+			if lastEntry.Status == "Opened" {
+				b.barrierLogs.Store(br.Phone, fmt.Sprintf("✅ Последний раз открыто %s в %s", lastEntry.Username, lastEntry.Timestamp.Format("02.01 15:04")))
+			} else if strings.HasPrefix(lastEntry.Status, "Error: ") {
+				errMsg := strings.TrimPrefix(lastEntry.Status, "Error: ")
+				b.barrierLogs.Store(br.Phone, fmt.Sprintf("❌ Ошибка: %s", errMsg))
+			}
+		}
+	}
+
+	if webServer != nil {
+		webServer.Statuses = &b.barrierStatuses
+		webServer.OpenFunc = func(barrierID string, userID int64, source string) error {
+			return b.OpenBarrierInternal(barrierID, userID, source)
+		}
+	}
+
+	return b, nil
+}
+
+func (b *Bot) OpenBarrierInternal(phone string, userID int64, source string) error {
+	// Race condition prevention
+	mRaw, _ := b.openingMu.LoadOrStore(phone, &sync.Mutex{})
+	mu := mRaw.(*sync.Mutex)
+	if !mu.TryLock() {
+		return fmt.Errorf("шлагбаум уже открывается")
+	}
+	defer mu.Unlock()
+
+	if lastOpen, ok := b.cooldowns.Load(phone); ok {
+		if time.Since(lastOpen.(time.Time)) < 5*time.Second {
+			return fmt.Errorf("подождите немного")
+		}
+	}
+	b.cooldowns.Store(phone, time.Now())
+
+	b.barrierStatuses.Store(phone, config.StatusOpening)
+	if b.webServer != nil {
+		b.webServer.NotifyStatusChange(phone, config.StatusOpening)
+	}
+
+	// Structured logging for journald visibility
+	log.Printf("BARRIER_OPEN_REQUEST user_id=%d source=%s barrier=%s", userID, source, phone)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	err := b.sipClient.OpenBarrier(ctx, phone)
+
+	if err != nil {
+		log.Printf("BARRIER_OPEN_ERROR user_id=%d source=%s barrier=%s error=%q", userID, source, phone, err.Error())
+		b.barrierStatuses.Store(phone, config.StatusError)
+		b.barrierLogs.Store(phone, fmt.Sprintf("❌ Ошибка: %v", err))
+		if b.webServer != nil {
+			b.webServer.NotifyStatusChange(phone, config.StatusError)
+		}
+
+		b.store.AddLog(phone, config.LogEntry{
+			UserID:    userID,
+			Username:  source,
+			Timestamp: time.Now(),
+			Status:    fmt.Sprintf("Error: %v", err),
+		})
+	} else {
+		log.Printf("BARRIER_OPEN_SUCCESS user_id=%d source=%s barrier=%s", userID, source, phone)
+		b.barrierStatuses.Store(phone, config.StatusOpened)
+		b.barrierLogs.Store(phone, fmt.Sprintf("✅ Последний раз открыто через %s в %s", source, time.Now().Format("02.01 15:04")))
+		if b.webServer != nil {
+			b.webServer.NotifyStatusChange(phone, config.StatusOpened)
+		}
+
+		b.store.AddLog(phone, config.LogEntry{
+			UserID:    userID,
+			Username:  source,
+			Timestamp: time.Now(),
+			Status:    "Opened",
+		})
+	}
+
+	// Return to online after 5 seconds
+	go func() {
+		time.Sleep(5 * time.Second)
+		b.barrierStatuses.Store(phone, config.StatusOnline)
+		if b.webServer != nil {
+			b.webServer.NotifyStatusChange(phone, config.StatusOnline)
+		}
+	}()
+
+	return err
+}
+
+func (b *Bot) Run(ctx context.Context) {
+	// Регистрация глобальных команд
+	b.registerGlobalCommands()
+
+	u := tgbotapi.NewUpdate(0)
+	u.Timeout = 60
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Stopping Telegram bot...")
+			return
+		default:
+			// Improved Update Fetching Loop
+			updates := b.api.GetUpdatesChan(u)
+
+			log.Println("Telegram update listener started")
+			if err := b.processUpdates(ctx, updates); err != nil {
+				log.Printf("Update processing stopped: %v. Re-initializing in 5 seconds...", err)
+				select {
+				case <-time.After(5 * time.Second):
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}
+}
+
+func (b *Bot) processUpdates(ctx context.Context, updates tgbotapi.UpdatesChannel) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case update, ok := <-updates:
+			if !ok {
+				return fmt.Errorf("updates channel closed")
+			}
+			b.safeHandleUpdate(update)
+		}
+	}
+}
+
+func (b *Bot) safeHandleUpdate(update tgbotapi.Update) {
+	// Panic Recovery in Main Loop
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("Recovered from panic in Telegram update handler: %v", r)
+		}
+	}()
+
+	if update.Message != nil {
+		b.handleMessage(update.Message)
+	} else if update.CallbackQuery != nil {
+		b.handleCallback(update.CallbackQuery)
+	}
+}
+
+func (b *Bot) registerGlobalCommands() {
+	commands := []tgbotapi.BotCommand{
+		{Command: "start", Description: "Главное меню"},
+		{Command: "help", Description: "Справка"},
+	}
+	if _, err := b.api.Request(tgbotapi.NewSetMyCommands(commands...)); err != nil {
+		log.Printf("Failed to register global commands: %v", err)
+	}
+}
+
+func (b *Bot) handleMessage(msg *tgbotapi.Message) {
+	userID := msg.From.ID
+
+	// Автоматически сохраняем или обновляем данные пользователя
+	fullName := strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
+	if fullName == "" {
+		fullName = msg.From.UserName
+	}
+	b.store.UpsertUser(config.User{
+		TelegramID: userID,
+		Username:   msg.From.UserName,
+		FullName:   fullName,
+	})
+
+	if msg.IsCommand() {
+		// Регистрация команд для конкретного пользователя в зависимости от прав
+		b.registerUserCommands(userID)
+
+		b.sessions.Delete(userID) // Сброс состояния при новой команде
+		switch msg.Command() {
+		case "start":
+			b.sendMainMenu(msg.Chat.ID, userID, 0)
+		case "help":
+			b.reply(msg, "Справка Barrier Bot:\n/start - Главное меню\n/admin - Панель управления (если есть доступ)")
+		case "admin":
+			b.sendAdminMenu(msg.Chat.ID, userID, 0)
+		default:
+			b.reply(msg, "Неизвестная команда. Используйте /start, чтобы открыть меню.")
+		}
+		return
+	}
+
+	// Обработка текстового ввода на основе состояния
+	if sessRaw, ok := b.sessions.Load(userID); ok {
+		sess := sessRaw.(Session)
+		b.handleStateInput(msg, sess)
+	}
+}
+
+func (b *Bot) registerUserCommands(userID int64) {
+	commands := []tgbotapi.BotCommand{
+		{Command: "start", Description: "Главное меню"},
+		{Command: "help", Description: "Справка"},
+	}
+
+	isAdmin := b.store.IsSuperAdmin(userID)
+	if !isAdmin {
+		for _, br := range b.store.GetBarriers() {
+			if b.store.IsBarrierAdmin(userID, br.Phone) {
+				isAdmin = true
+				break
+			}
+		}
+	}
+
+	if isAdmin {
+		commands = append(commands, tgbotapi.BotCommand{Command: "admin", Description: "Панель администратора"})
+	}
+
+	scope := tgbotapi.NewBotCommandScopeChat(userID)
+	if _, err := b.api.Request(tgbotapi.NewSetMyCommandsWithScope(scope, commands...)); err != nil {
+		log.Printf("Failed to register user commands for user %d: %v", userID, err)
+	}
+}
+
+func (b *Bot) getMainMenuKeyboard(userID int64) tgbotapi.InlineKeyboardMarkup {
+	var rows [][]tgbotapi.InlineKeyboardButton
+
+	// 1. Список шлагбаумов
+	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("🚧 Открыть шлагбаум", "barrier_list"),
+	))
+
+	// 2. Гостевой доступ
+	canGrantAny := false
+	for _, br := range b.store.GetBarriers() {
+		if b.store.CanGrantGuestAccess(userID, br.Phone) {
+			canGrantAny = true
+			break
+		}
+	}
+
+	if canGrantAny {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("👤 Гостевой доступ", "guest_access_menu"),
+		))
+	}
+
+	// 3. Личный веб-интерфейс (только для гостей)
+	if b.store.IsGuestOnly(userID) {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🌐 Веб-интерфейс", "show_web_link"),
+		))
+	}
+
+	// 4. Админ-панель
+	isAdmin := b.store.IsSuperAdmin(userID)
+	if !isAdmin {
+		for _, br := range b.store.GetBarriers() {
+			if b.store.IsBarrierAdmin(userID, br.Phone) {
+				isAdmin = true
+				break
+			}
+		}
+	}
+
+	if isAdmin {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🛠 Админ-панель", "admin_menu"),
+		))
+	}
+
+	if b.store.IsSuperAdmin(userID) {
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🚧 Управление шлагбаумами", "manage_barriers"),
+		))
+	}
+
+	return tgbotapi.NewInlineKeyboardMarkup(rows...)
+}
+
+func (b *Bot) sendMainMenu(chatID int64, userID int64, messageID int) {
+	user, _ := b.store.GetUser(userID)
+	name := user.FullName
+	if name == "" {
+		name = "Гость"
+	}
+
+	text := fmt.Sprintf("🚧 Управление шлагбаумом\nЗдравствуйте, %s", name)
+	kb := b.getMainMenuKeyboard(userID)
+
+	if messageID > 0 {
+		edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+		edit.ReplyMarkup = &kb
+		if _, err := b.api.Request(edit); err != nil {
+			log.Printf("Failed to edit main menu for user %d: %v", userID, err)
+		}
+	} else {
+		msg := tgbotapi.NewMessage(chatID, text)
+		msg.ReplyMarkup = kb
+		if _, err := b.api.Send(msg); err != nil {
+			log.Printf("Failed to send main menu to user %d: %v", userID, err)
+		}
+	}
+}
+
+func (b *Bot) reply(msg *tgbotapi.Message, text string) {
+	newMsg := tgbotapi.NewMessage(msg.Chat.ID, text)
+	if _, err := b.api.Send(newMsg); err != nil {
+		log.Printf("Failed to send reply to user %d: %v", msg.From.ID, err)
+	}
+}
+
+== ./internal/sip/client.go
+package sip
+
+import (
+	"context"
+	"crypto/md5"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ghettovoice/gosip"
+	"github.com/ghettovoice/gosip/log"
+	"github.com/ghettovoice/gosip/sip"
+)
+
+type Client struct {
+	ua            gosip.Server
+	host          string // Domain/Realm (e.g., multifon.ru)
+	outboundProxy string // Registrar (e.g., sbc.megafon.ru)
+	port          int
+	user          string
+	password      string
+
+	publicIP   string
+	publicPort int
+	mu         sync.RWMutex
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	debug  bool
+
+	// Auth state for RFC 2617/7616 compliance
+	authMu    sync.Mutex
+	ncCounter uint32
+	lastNonce string
+}
+
+func NewClient(host, outboundProxy string, port int, user, password string, debug bool) (*Client, error) {
+	logger := log.NewDefaultLogrusLogger()
+	if !debug {
+		logger.SetLevel(uint32(log.ErrorLevel))
+	}
+	ua := gosip.NewServer(gosip.ServerConfig{
+		UserAgent: "Asterisk PBX",
+	}, nil, nil, logger)
+
+	if err := ua.Listen("udp", "0.0.0.0:5060"); err != nil {
+		return nil, fmt.Errorf("sip listen error: %w", err)
+	}
+
+	// Register handler for incoming BYE (remote hangup)
+	ua.OnRequest(sip.BYE, func(req sip.Request, tx sip.ServerTransaction) {
+		res := sip.NewResponseFromRequest("", req, 200, "OK", "")
+		tx.Respond(res)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		ua:            ua,
+		host:          host,
+		outboundProxy: outboundProxy,
+		port:          port,
+		user:          user,
+		password:      password,
+		ctx:           ctx,
+		cancel:        cancel,
+		debug:         debug,
+	}
+
+	return c, nil
+}
+
+func (c *Client) Start() {
+	go func() {
+		// Use exponential backoff for registration attempts
+		// Default interval increased to 240s per requirement to reduce SBC load
+		delay := 120 * time.Second
+		for {
+			select {
+			case <-time.After(delay):
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				if err := c.Register(ctx); err != nil {
+					fmt.Printf("Periodic registration failed: %v\n", err)
+
+					// RFC-compliant backoff: double the delay on failure to avoid flooding SBC during IP bans
+					delay *= 2
+					if delay > 30*time.Minute {
+						delay = 30 * time.Minute
+					}
+					fmt.Printf("Retrying registration in %v to recover from potential temporary ban\n", delay)
+				} else {
+					fmt.Println("Periodic registration successful")
+					// Reset delay to standard 240s on success
+					delay = 120 * time.Second
+				}
+				cancel()
+			case <-c.ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+func (c *Client) Close() {
+	c.cancel()
+	c.ua.Shutdown()
+}
+
+func (c *Client) Register(ctx context.Context) error {
+	userUri := &sip.SipUri{}
+	userUri.SetUser(sip.String{Str: c.user})
+	userUri.SetHost(c.host)
+
+	domainUri := &sip.SipUri{}
+	domainUri.SetHost(c.host)
+
+	req := c.createBaseRequest(sip.REGISTER, userUri, userUri, domainUri)
+	expires := sip.Expires(180)
+	req.AppendHeader(&expires)
+
+	return c.doRequestWithAuth(ctx, req)
+}
+
+func (c *Client) OpenBarrier(ctx context.Context, phoneNumber string) error {
+	phoneNumber = strings.TrimPrefix(phoneNumber, "+")
+
+	userUri := &sip.SipUri{}
+	userUri.SetUser(sip.String{Str: c.user})
+	userUri.SetHost(c.host)
+
+	toUri := &sip.SipUri{}
+	toUri.SetUser(sip.String{Str: phoneNumber})
+	toUri.SetHost(c.host)
+
+	ip := getLocalIP()
+	c.mu.RLock()
+	if c.publicIP != "" {
+		ip = c.publicIP
+	}
+	c.mu.RUnlock()
+
+	// Megafon Multifon requires a non-zero RTP port even if media is inactive.
+	// We'll use a dummy port in the provider's range (10000-27999)
+	// but we won't actually open it.
+	dummyRtpPort := 10000 + (time.Now().UnixNano() % 10000)
+
+	sdp := fmt.Sprintf("v=0\r\n"+
+		"o=- %d %d IN IP4 %s\r\n"+
+		"s=-\r\n"+
+		"c=IN IP4 %s\r\n"+
+		"t=0 0\r\n"+
+		"m=audio %d RTP/AVP 8 0\r\n"+
+		"a=rtpmap:8 PCMA/8000\r\n"+
+		"a=rtpmap:0 PCMU/8000\r\n"+
+		"a=sendonly\r\n"+
+		"a=ptime:20\r\n", time.Now().Unix(), time.Now().Unix(), ip, ip, dummyRtpPort)
+
+	req := c.createBaseRequest(sip.INVITE, userUri, toUri, toUri)
+	req.AppendHeader(&sip.GenericHeader{HeaderName: "Allow", Contents: "INVITE, ACK, CANCEL, BYE, NOTIFY, REFER, MESSAGE, INFO, SUBSCRIBE"})
+	contentType := sip.ContentType("application/sdp")
+	req.AppendHeader(&contentType)
+	req.SetBody(sdp, true)
+
+	if c.debug {
+		fmt.Printf("[SIP] Outgoing INVITE:\n%s\n", req.String())
+	}
+
+	tx, err := c.ua.Request(req)
+	if err != nil {
+		return err
+	}
+
+	var response sip.Response
+	var lastReq sip.Request = req
+	// Handle provisional responses (like 100 Trying, 180 Ringing)
+	for {
+		select {
+		case res := <-tx.Responses():
+			if c.debug {
+				fmt.Printf("[SIP] Incoming response to INVITE: %d %s\n%s\n", res.StatusCode(), res.Reason(), res.String())
+			}
+			if res.StatusCode() < 200 {
+				continue // Skip provisional responses
+			}
+			if res.StatusCode() == 401 || res.StatusCode() == 407 {
+				authHeader := c.buildAuthHeader(res, string(sip.INVITE), req.Recipient().String())
+
+				newReq := req.Clone().(sip.Request)
+				newReq.AppendHeader(authHeader)
+				if cseq, ok := newReq.CSeq(); ok {
+					cseq.SeqNo++
+				}
+
+				if c.debug {
+					fmt.Printf("[SIP] Outgoing Auth-INVITE:\n%s\n", newReq.String())
+				}
+
+				lastReq = newReq
+				tx2, err := c.ua.Request(newReq)
+				if err != nil {
+					return err
+				}
+				// Handle responses for the second request
+				for {
+					res2 := <-tx2.Responses()
+					if c.debug {
+						fmt.Printf("[SIP] Incoming response to Auth-INVITE: %d %s\n%s\n", res2.StatusCode(), res2.Reason(), res2.String())
+					}
+					if res2.StatusCode() < 200 {
+						continue
+					}
+					response = res2
+					break
+				}
+			} else {
+				response = res
+			}
+			goto handled
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+handled:
+
+	if response.StatusCode() != 200 {
+		return fmt.Errorf("call failed: %d %s", response.StatusCode(), response.Reason())
+	}
+
+	ack := sip.NewAckRequest("", lastReq, response, "", nil)
+	c.ua.Send(ack)
+
+	select {
+	case <-time.After(1 * time.Second):
+	case <-ctx.Done():
+	}
+
+	// Create BYE request within the same dialog
+	bye := lastReq.Clone().(sip.Request)
+	bye.SetMethod(sip.BYE)
+	// Must use 'To' header from the response as it contains the required 'tag'
+	if to, ok := response.To(); ok {
+		bye.ReplaceHeaders(to.Name(), []sip.Header{to})
+	}
+	if cseq, ok := bye.CSeq(); ok {
+		cseq.SeqNo++
+		cseq.MethodName = sip.BYE
+	}
+	// Remove media headers and body
+	bye.RemoveHeader("Content-Type")
+	bye.RemoveHeader("Content-Length")
+	bye.SetBody("", true)
+
+	if c.debug {
+		fmt.Printf("[SIP] Outgoing BYE:\n%s\n", bye.String())
+	}
+	c.ua.Send(bye)
+
+	return nil
+}
+
+func (c *Client) doRequestWithAuth(ctx context.Context, req sip.Request) error {
+	if c.debug {
+		fmt.Printf("[SIP] Outgoing request (%s):\n%s\n", req.Method(), req.String())
+	}
+	tx, err := c.ua.Request(req)
+	if err != nil {
+		return err
+	}
+
+	select {
+	case res := <-tx.Responses():
+		if c.debug {
+			fmt.Printf("[SIP] Incoming response to %s: %d %s\n%s\n", req.Method(), res.StatusCode(), res.Reason(), res.String())
+		}
+		if res.StatusCode() == 401 || res.StatusCode() == 407 {
+			authUri := req.Recipient().String()
+			authHeader := c.buildAuthHeader(res, string(req.Method()), authUri)
+
+			newReq := req.Clone().(sip.Request)
+			newReq.AppendHeader(authHeader)
+			if cseq, ok := newReq.CSeq(); ok {
+				cseq.SeqNo++
+			}
+
+			if c.debug {
+				fmt.Printf("[SIP] Outgoing auth request (%s):\n%s\n", newReq.Method(), newReq.String())
+			}
+
+			tx2, err := c.ua.Request(newReq)
+			if err != nil {
+				return err
+			}
+			res = <-tx2.Responses()
+			if c.debug {
+				fmt.Printf("[SIP] Incoming auth response to %s: %d %s\n%s\n", newReq.Method(), res.StatusCode(), res.Reason(), res.String())
+			}
+		}
+
+		if res.StatusCode() == 200 {
+			c.updateNAT(res)
+			return nil
+		}
+		return fmt.Errorf("request failed: %d %s", res.StatusCode(), res.Reason())
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) createBaseRequest(method sip.RequestMethod, fromUri, toUri, recipientUri sip.Uri) sip.Request {
+	callIDStr := fmt.Sprintf("%d@%s", time.Now().UnixNano(), getLocalIP())
+	if c.publicIP != "" {
+		callIDStr = fmt.Sprintf("%d@%s", time.Now().UnixNano(), c.publicIP)
+	}
+	callID := sip.CallID(callIDStr)
+
+	uaHeader := sip.UserAgentHeader("Asterisk PBX")
+	maxForwards := sip.MaxForwards(70)
+
+	req := sip.NewRequest(
+		"",
+		method,
+		recipientUri,
+		"SIP/2.0",
+		[]sip.Header{
+			(&sip.Address{Uri: fromUri}).AsFromHeader(),
+			(&sip.Address{Uri: toUri}).AsToHeader(),
+			&sip.ContactHeader{Address: c.getContact()},
+			&callID,
+			&sip.CSeq{SeqNo: 1, MethodName: method},
+			&uaHeader,
+			&maxForwards,
+		},
+		"",
+		nil,
+	)
+
+	req.SetDestination(fmt.Sprintf("%s:%d", c.outboundProxy, c.port))
+
+	if via, ok := req.Via(); ok && len(via) > 0 {
+		via[0].Params.Add("rport", nil)
+		via[0].Host = getLocalIP()
+		if c.publicIP != "" {
+			via[0].Host = c.publicIP
+		}
+	}
+
+	return req
+}
+
+func (c *Client) updateNAT(res sip.Response) {
+	if via, ok := res.Via(); ok && len(via) > 0 {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if rec, ok := via[0].Params.Get("received"); ok {
+			c.publicIP = rec.String()
+		}
+		if rp, ok := via[0].Params.Get("rport"); ok {
+			fmt.Sscanf(rp.String(), "%d", &c.publicPort)
+		}
+	}
+}
+
+func (c *Client) buildAuthHeader(res sip.Response, method, uri string) sip.Header {
+	var challenges []sip.Header
+	challenges = append(challenges, res.GetHeaders("WWW-Authenticate")...)
+	challenges = append(challenges, res.GetHeaders("Proxy-Authenticate")...)
+
+	if len(challenges) == 0 {
+		return nil
+	}
+
+	challenge := challenges[0].Value()
+	parts := parseChallenge(challenge)
+
+	realm := parts["realm"]
+	nonce := parts["nonce"]
+	opaque, hasOpaque := parts["opaque"]
+	qopList := parts["qop"]
+
+	// Digest state management for RFC 2617/7616 compliance
+	// Megafon SBC detects duplicate nc values as replay attacks.
+	c.authMu.Lock()
+	if c.lastNonce != nonce {
+		// Server rotated nonce, reset the monotonic counter
+		c.lastNonce = nonce
+		c.ncCounter = 0
+	}
+	c.ncCounter++
+	nc := fmt.Sprintf("%08x", c.ncCounter)
+	c.authMu.Unlock()
+
+	// Unique cnonce per request to satisfy security requirements and Multifon's strict parser
+	cnonce := fmt.Sprintf("%016x", time.Now().UnixNano())
+
+	// Multifon typically expects the 11-digit number as the username.
+	digestUser := c.user
+	if idx := strings.Index(digestUser, "@"); idx != -1 {
+		digestUser = digestUser[:idx]
+	}
+
+	ha1 := md5Hash(fmt.Sprintf("%s:%s:%s", digestUser, realm, c.password))
+	ha2 := md5Hash(fmt.Sprintf("%s:%s", method, uri))
+
+	var authRes string
+	var contents string
+
+	useQop := false
+	if qopList != "" {
+		for _, v := range strings.Split(qopList, ",") {
+			if strings.TrimSpace(v) == "auth" {
+				useQop = true
+				break
+			}
+		}
+	}
+
+	if useQop {
+		qop := "auth"
+		// Response = MD5(HA1:nonce:nc:cnonce:qop:HA2)
+		authRes = md5Hash(fmt.Sprintf("%s:%s:%s:%s:%s:%s", ha1, nonce, nc, cnonce, qop, ha2))
+		contents = fmt.Sprintf(`Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s", qop=%s, nc=%s, cnonce="%s"`, digestUser, realm, nonce, uri, authRes, qop, nc, cnonce)
+	} else {
+		// Fallback for non-qop path: Response = MD5(HA1:nonce:HA2)
+		authRes = md5Hash(fmt.Sprintf("%s:%s:%s", ha1, nonce, ha2))
+		contents = fmt.Sprintf(`Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s"`, digestUser, realm, nonce, uri, authRes)
+	}
+
+	if hasOpaque {
+		contents = fmt.Sprintf(`%s, opaque="%s"`, contents, opaque)
+	}
+
+	return &sip.GenericHeader{
+		HeaderName: "Authorization",
+		Contents:   contents,
+	}
+}
+
+func (c *Client) getContact() sip.Uri {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	host := getLocalIP()
+	if c.publicIP != "" {
+		host = c.publicIP
+	}
+	portVal := sip.Port(5060)
+	if c.publicPort != 0 {
+		portVal = sip.Port(c.publicPort)
+	}
+
+	uri := &sip.SipUri{}
+	uri.SetUser(sip.String{Str: c.user})
+	uri.SetHost(host)
+	uri.SetPort(&portVal)
+	return uri
+}
+
+func getLocalIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	for _, address := range addrs {
+		if ipnet, ok := address.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ipnet.IP.To4() != nil {
+				return ipnet.IP.String()
+			}
+		}
+	}
+	return "127.0.0.1"
+}
+
+func md5Hash(text string) string {
+	h := md5.New()
+	io.WriteString(h, text)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func parseChallenge(challenge string) map[string]string {
+	result := make(map[string]string)
+
+	idx := strings.Index(challenge, "Digest ")
+	if idx != -1 {
+		challenge = challenge[idx+7:]
+	}
+
+	parts := strings.Split(challenge, ",")
+	for _, part := range parts {
+		subparts := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(subparts) == 2 {
+			key := subparts[0]
+			val := strings.Trim(subparts[1], `"`)
+			result[key] = val
+		}
+	}
+	return result
+}
+
+== ./go.sum
+github.com/BurntSushi/toml v1.3.2 h1:o7IhLm0Msx3BaB+n3Ag7L8EVlByGnpq14C4YWiu/gL8=
+github.com/BurntSushi/toml v1.3.2/go.mod h1:CxXYINrC8qIiEnFrOxCa7Jy5BFHlXnUU2pbicEuybxQ=
+github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
+github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+github.com/discoviking/fsm v0.0.0-20150126104936-f4a273feecca h1:cTTdXpkQ1aVbOOmHwdwtYuwUZcQtcMrleD1UXLWhAq8=
+github.com/discoviking/fsm v0.0.0-20150126104936-f4a273feecca/go.mod h1:W+3LQaEkN8qAwwcw0KC546sUEnX86GIT8CcMLZC4mG0=
+github.com/fsnotify/fsnotify v1.4.7/go.mod h1:jwhsz4b93w/PPRr/qN1Yymfu8t87LnFCMoQvtojpjFo=
+github.com/fsnotify/fsnotify v1.4.9 h1:hsms1Qyu0jgnwNXIxa+/V/PDsU6CfLf6CNO8H7IWoS4=
+github.com/fsnotify/fsnotify v1.4.9/go.mod h1:znqG4EE+3YCdAaPaxE2ZRY/06pZUdp0tY4IgpuI1SZQ=
+github.com/ghettovoice/gosip v0.0.0-20260603143348-d1f3b494c69a h1:k/7ZEbDy5yBYs723U66dtG7Z2IU1oNBd2y1lW6oYF40=
+github.com/ghettovoice/gosip v0.0.0-20260603143348-d1f3b494c69a/go.mod h1:Cb2Ioas/4d5T9XUMFKLxjMxjmZVBONNrICOyiDdS4Xw=
+github.com/go-telegram-bot-api/telegram-bot-api/v5 v5.5.1 h1:wG8n/XJQ07TmjbITcGiUaOtXxdrINDz1b0J1w0SzqDc=
+github.com/go-telegram-bot-api/telegram-bot-api/v5 v5.5.1/go.mod h1:A2S0CWkNylc2phvKXWBBdD3K0iGnDBGbzRpISP2zBl8=
+github.com/gobwas/httphead v0.1.0 h1:exrUm0f4YX0L7EBwZHuCF4GDp8aJfVeBrlLQrs6NqWU=
+github.com/gobwas/httphead v0.1.0/go.mod h1:O/RXo79gxV8G+RqlR/otEwx4Q36zl9rqC5u12GKvMCM=
+github.com/gobwas/pool v0.2.1 h1:xfeeEhW7pwmX8nuLVlqbzVc7udMDrwetjEv+TZIz1og=
+github.com/gobwas/pool v0.2.1/go.mod h1:q8bcK0KcYlCgd9e7WYLm9LpyS+YeLd8JVDW6WezmKEw=
+github.com/gobwas/ws v1.1.0-rc.1 h1:VK3aeRXMI8osaS6YCDKNZhU6RKtcP3B2wzqxOogNDz8=
+github.com/gobwas/ws v1.1.0-rc.1/go.mod h1:nzvNcVha5eUziGrbxFCo6qFIojQHjJV5cLYIbezhfL0=
+github.com/golang/protobuf v1.2.0/go.mod h1:6lQm79b+lXiMfvg/cZm0SGofjICqVBUtrP5yJMmIC1U=
+github.com/golang/protobuf v1.4.0-rc.1/go.mod h1:ceaxUfeHdC40wWswd/P6IGgMaK3YpKi5j83Wpe3EHw8=
+github.com/golang/protobuf v1.4.0-rc.1.0.20200221234624-67d41d38c208/go.mod h1:xKAWHe0F5eneWXFV3EuXVDTCmh+JuBKY0li0aMyXATA=
+github.com/golang/protobuf v1.4.0-rc.2/go.mod h1:LlEzMj4AhA7rCAGe4KMBDvJI+AwstrUpVNzEA03Pprs=
+github.com/golang/protobuf v1.4.0-rc.4.0.20200313231945-b860323f09d0/go.mod h1:WU3c8KckQ9AFe+yFwt9sWVRKCVIyN9cPHBJSNnbL67w=
+github.com/golang/protobuf v1.4.0/go.mod h1:jodUvKwWbYaEsadDk5Fwe5c77LiNKVO9IDvqG2KuDX0=
+github.com/golang/protobuf v1.4.2/go.mod h1:oDoupMAO8OvCJWAcko0GGGIgR6R6ocIYbsSw735rRwI=
+github.com/google/go-cmp v0.3.0/go.mod h1:8QqcDgzrUqlUb/G2PQTWiueGozuR1884gddMywk6iLU=
+github.com/google/go-cmp v0.3.1/go.mod h1:8QqcDgzrUqlUb/G2PQTWiueGozuR1884gddMywk6iLU=
+github.com/google/go-cmp v0.4.0/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/gNBxE=
+github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
+github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
+github.com/hpcloud/tail v1.0.0/go.mod h1:ab1qPbhIpdTxEkNHXyeSf5vhxWSCs/tWer42PpOxQnU=
+github.com/mattn/go-colorable v0.1.4 h1:snbPLB8fVfU9iwbbo30TPtbLRzwWu6aJS6Xh4eaaviA=
+github.com/mattn/go-colorable v0.1.4/go.mod h1:U0ppj6V5qS13XJ6of8GYAs25YV2eR4EVcfRqFIhoBtE=
+github.com/mattn/go-isatty v0.0.8 h1:HLtExJ+uU2HOZ+wI0Tt5DtUDrx8yhUqDcp7fYERX4CE=
+github.com/mattn/go-isatty v0.0.8/go.mod h1:Iq45c/XA43vh69/j3iqttzPXn0bhXyGjM0Hdxcsrc5s=
+github.com/mgutz/ansi v0.0.0-20170206155736-9520e82c474b h1:j7+1HpAFS1zy5+Q4qx1fWh90gTKwiN4QCGoY9TWyyO4=
+github.com/mgutz/ansi v0.0.0-20170206155736-9520e82c474b/go.mod h1:01TrycV0kFyexm33Z7vhZRXopbI8J3TDReVlkTgMUxE=
+github.com/nxadm/tail v1.4.4/go.mod h1:kenIhsEOeOJmVchQTgglprH7qJGnHDVpk1VPCcaMI8A=
+github.com/nxadm/tail v1.4.5 h1:obHEce3upls1IBn1gTw/o7bCv7OJb6Ib/o7wNO+4eKw=
+github.com/nxadm/tail v1.4.5/go.mod h1:kenIhsEOeOJmVchQTgglprH7qJGnHDVpk1VPCcaMI8A=
+github.com/onsi/ginkgo v1.6.0/go.mod h1:lLunBs/Ym6LB5Z9jYTR76FiuTmxDTDusOGeTQH+WWjE=
+github.com/onsi/ginkgo v1.12.1/go.mod h1:zj2OWP4+oCPe1qIXoGWkgMRwljMUYCdkwsT2108oapk=
+github.com/onsi/ginkgo v1.14.2 h1:8mVmC9kjFFmA8H4pKMUhcblgifdkOIXPvbhN1T36q1M=
+github.com/onsi/ginkgo v1.14.2/go.mod h1:iSB4RoI2tjJc9BBv4NKIKWKya62Rps+oPG/Lv9klQyY=
+github.com/onsi/gomega v1.7.1/go.mod h1:XdKZgCCFLUoM/7CFJVPcG8C1xQ1AJ0vpAezJrB7JYyY=
+github.com/onsi/gomega v1.10.1/go.mod h1:iN09h71vgCQne3DLsj+A5owkum+a2tYe+TOCB1ybHNo=
+github.com/onsi/gomega v1.10.4 h1:NiTx7EEvBzu9sFOD1zORteLSt3o8gnlvZZwSE9TnY9U=
+github.com/onsi/gomega v1.10.4/go.mod h1:g/HbgYopi++010VEqkFgJHKC09uJiW9UkXvMUuKHUCQ=
+github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+github.com/satori/go.uuid v1.2.1-0.20181028125025-b2ce2384e17b h1:gQZ0qzfKHQIybLANtM3mBXNUtOfsCFXeTsnBqCsx1KM=
+github.com/satori/go.uuid v1.2.1-0.20181028125025-b2ce2384e17b/go.mod h1:dA0hQrYB0VpLJoorglMZABFdXlWrHn1NEOzdhQKdks0=
+github.com/sirupsen/logrus v1.8.3 h1:DBBfY8eMYazKEJHb3JKpSPfpgd2mBCoNFlQx6C5fftU=
+github.com/sirupsen/logrus v1.8.3/go.mod h1:naHLuLoDiP4jHNo9R0sCBMtWGeIprob74mVsIT4qYEQ=
+github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
+github.com/stretchr/testify v1.7.0 h1:nwc3DEeHmmLAfoZucVR881uASk0Mfjw8xYJ99tb5CcY=
+github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
+github.com/tevino/abool v0.0.0-20170917061928-9b9efcf221b5 h1:hNna6Fi0eP1f2sMBe/rJicDmaHmoXGe1Ta84FPYHLuE=
+github.com/tevino/abool v0.0.0-20170917061928-9b9efcf221b5/go.mod h1:f1SCnEOt6sc3fOJfPQDRDzHOtSXuTtnz0ImG9kPRDV0=
+github.com/x-cray/logrus-prefixed-formatter v0.5.2 h1:00txxvfBM9muc0jiLIEAkAcIMJzfthRT6usrui8uGmg=
+github.com/x-cray/logrus-prefixed-formatter v0.5.2/go.mod h1:2duySbKsL6M18s5GU7VPsoEPHyzalCE06qoARUCeBBE=
+golang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2/go.mod h1:djNgcEr1/C05ACkg1iLfiJU5Ep61QUkGW8qpdssI0+w=
+golang.org/x/crypto v0.0.0-20200622213623-75b288015ac9 h1:psW17arqaxU48Z5kZ0CQnkZWQJsqcURM6tKiBApRjXI=
+golang.org/x/crypto v0.0.0-20200622213623-75b288015ac9/go.mod h1:LzIPMQfyMNhhGPhUkYOs5KpL4U8rLKemX1yGLhDgUto=
+golang.org/x/net v0.0.0-20180906233101-161cd47e91fd/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=
+golang.org/x/net v0.0.0-20190404232315-eb5bcb51f2a3/go.mod h1:t9HGtf8HONx5eT2rtn7q6eTqICYqUVnKs3thJo3Qplg=
+golang.org/x/net v0.0.0-20200520004742-59133d7f0dd7/go.mod h1:qpuaurCH72eLCgpAm/N6yyVIVM9cpaDIP3A8BGJEC5A=
+golang.org/x/net v0.0.0-20201202161906-c7110b5ffcbb h1:eBmm0M9fYhWpKZLjQUUKka/LtIxf46G4fxeEz5KJr9U=
+golang.org/x/net v0.0.0-20201202161906-c7110b5ffcbb/go.mod h1:sp8m0HH+o8qH0wwXwYZr8TS3Oi6o0r6Gce1SSxlDquU=
+golang.org/x/sync v0.0.0-20180314180146-1d60e4601c6f/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
+golang.org/x/sys v0.0.0-20180909124046-d0be0721c37e/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
+golang.org/x/sys v0.0.0-20190215142949-d0b11bdaac8a/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
+golang.org/x/sys v0.0.0-20190222072716-a9d3bda3a223/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
+golang.org/x/sys v0.0.0-20190412213103-97732733099d/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20190904154756-749cb33beabd/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20191005200804-aed5e4c7ecf9/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20191120155948-bd437916bb0e/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20200323222414-85ca7c5b95cd/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20200519105757-fe76b779f299/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20200930185726-fdedc70b468f/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20201207223542-d4d67f95c62d/go.mod h1:h1NjWce9XRLGQEsW7wpKNCjG9DtNlClVuFLEZdDNbEs=
+golang.org/x/sys v0.0.0-20220715151400-c0bba94af5f8/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/sys v0.1.0 h1:kunALQeHf1/185U1i0GOB/fy1IPRDDpuoOOqRReG57U=
+golang.org/x/sys v0.1.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+golang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=
+golang.org/x/text v0.3.2/go.mod h1:bEr9sfX3Q8Zfm5fL9x+3itogRgK3+ptLWKqgva+5dAk=
+golang.org/x/text v0.3.3 h1:cokOdA+Jmi5PJGXLlLllQSgYigAEfHXJAERHVMaCc2k=
+golang.org/x/text v0.3.3/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=
+golang.org/x/tools v0.0.0-20180917221912-90fa682c2a6e/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=
+golang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
+golang.org/x/xerrors v0.0.0-20200804184101-5ec99f83aff1 h1:go1bK/D/BFZV2I8cIQd1NKEZ+0owSTG1fDTci4IqFcE=
+golang.org/x/xerrors v0.0.0-20200804184101-5ec99f83aff1/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
+google.golang.org/protobuf v0.0.0-20200109180630-ec00e32a8dfd/go.mod h1:DFci5gLYBciE7Vtevhsrf46CRTquxDuWsQurQQe4oz8=
+google.golang.org/protobuf v0.0.0-20200221191635-4d8936d0db64/go.mod h1:kwYJMbMJ01Woi6D6+Kah6886xMZcty6N08ah7+eCXa0=
+google.golang.org/protobuf v0.0.0-20200228230310-ab0ca4ff8a60/go.mod h1:cfTl7dwQJ+fmap5saPgwCLgHXTUD7jkjRqWcaiX5VyM=
+google.golang.org/protobuf v1.20.1-0.20200309200217-e05f789c0967/go.mod h1:A+miEFZTKqfCUM6K7xSMQL9OKL/b6hQv+e19PK+JZNE=
+google.golang.org/protobuf v1.21.0/go.mod h1:47Nbq4nVaFHyn7ilMalzfO3qCViNmqZ2kzikPIcrTAo=
+google.golang.org/protobuf v1.23.0/go.mod h1:EGpADcykh3NcUnDUJcl1+ZksZNG86OlYog2l/sGQquU=
+gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=
+gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+gopkg.in/fsnotify.v1 v1.4.7/go.mod h1:Tz8NjZHkW78fSQdbUxIjBTcgA1z1m8ZHf0WmKUhAMys=
+gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7 h1:uRGJdciOHaEIrze2W8Q3AKkepLTh2hOroT7a+7czfdQ=
+gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7/go.mod h1:dt/ZhP58zS4L8KSrWDmTeBkI65Dw0HsyUHuEVlX15mw=
+gopkg.in/yaml.v2 v2.2.4/go.mod h1:hI93XBmqTisBFMUTm0b8Fm+jr3Dg1NNxqwp+5A1VGuI=
+gopkg.in/yaml.v2 v2.3.0 h1:clyUAQHOM3G0M3f5vQj7LuJrETvjVot3Z5el9nffUtU=
+gopkg.in/yaml.v2 v2.3.0/go.mod h1:hI93XBmqTisBFMUTm0b8Fm+jr3Dg1NNxqwp+5A1VGuI=
+gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c h1:dUUwHk2QECo/6vqA44rthZ8ie2QXMNeKRTHCNY2nXvo=
+gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+
+== ./README.md
+# Barrier Bot 🚧
+
+Telegram-бот для управления физическими шлагбаумами через SIP-телефонию. Разработан специально для работы с сервисом **Мегафон Мультифон**, поддерживает строгий RBAC (управление ролями), гостевые доступы и работу в IPv6-окружении.
+
+## Основные возможности
+
+*   **Управление через SIP**: Открытие шлагбаума простым звонком (signaling-only, без RTP).
+*   **Гибкий доступ**: Постоянные пользователи, администраторы шлагбаумов и временные гости.
+*   **Автоматическое истечение прав**: Доступ аннулируется автоматически по истечении заданного срока.
+*   **SPA-интерфейс**: Бот работает в режиме "одного сообщения", обновляя текущее меню вместо спама новыми сообщениями.
+*   **Безопасность**: Атомарная перезапись конфигурации (TOML), подробный аудит действий администраторов.
+*   **NAT Traversal**: Поддержка `rport` и автоматическое определение публичного IP.
+
+## Требования
+
+*   Go 1.22+
+*   Аккаунт **Мегафон Мультифон** (с установленным SIP-паролем).
+*   Токен Telegram бота от [@BotFather](https://t.me/BotFather).
+
+## Быстрый старт
+
+1.  **Сборка:**
+    ```bash
+    go build -o barrier-bot ./cmd/bot/main.go
+    ```
+
+2.  **Настройка конфигурации:**
+    Скопируйте `config.example.toml` в `config.toml` и заполните данные:
+    *   `telegram_token`
+    *   `master_admin_id` (ваш ID, можно узнать у [@userinfobot](https://t.me/userinfobot))
+    *   Данные SIP (логин Multifon — это номер телефона без `+`)
+
+3.  **Запуск:**
+    ```bash
+    ./barrier-bot -config config.toml
+    ```
+
+## Деплой на сервер (Systemd)
+
+### 1. Подготовка системы
+Создайте пользователя и директории:
+```bash
+sudo useradd -r -s /bin/false barrier-bot
+sudo mkdir /etc/barrier-bot
+sudo chown barrier-bot:barrier-bot /etc/barrier-bot
+```
+
+### 2. Установка бинарного файла
+```bash
+sudo mv barrier-bot /usr/local/bin/
+sudo chmod +x /usr/local/bin/barrier-bot
+```
+
+### 3. Создание сервиса
+Создайте файл `/etc/systemd/system/barrier-bot.service`:
+
+```ini
+[Unit]
+Description=Barrier Bot - Telegram SIP Barrier Controller
+Documentation=https://github.com/khaliullov/barrier-bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=barrier-bot
+Group=barrier-bot
+
+# Путь к конфигу
+ExecStart=/usr/local/bin/barrier-bot -config /etc/barrier-bot/config.toml
+
+# Перезапуск
+Restart=on-failure
+RestartSec=5s
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# === Security Hardening ===
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+
+# Разрешаем запись ТОЛЬКО в директорию конфига (атомарная перезапись TOML)
+ReadWritePaths=/etc/barrier-bot
+
+# Сетевые разрешения (SIP UDP 5060 + HTTPS для Telegram API)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+# Логирование
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=barrier-bot
+
+# Окружение
+Environment=GOTRACEBACK=crash
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 4. Запуск
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now barrier-bot
+```
+
+### 5. Настройка Nginx (Проксирование)
+
+Для доступа к веб-интерфейсу снаружи настройте Nginx как реверс-прокси. Добавьте следующий блок в конфигурацию вашего сайта:
+
+```nginx
+location /guest/ {
+    proxy_pass http://127.0.0.1:8080/guest/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # WebSocket support
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "Upgrade";
+}
+```
+
+## Управление
+
+*   **/start** — Основное меню управления шлагбаумами.
+*   **/admin** — Панель администратора (управление пользователями, админами и просмотр логов).
+*   **/guest_access** — Быстрое создание гостевого пропуска на 24 часа.
+
+## Архитектура ролей
+
+1.  **Super Admin** (Master): Полный доступ, создание новых шлагбаумов, назначение других админов.
+2.  **Barrier Admin**: Управление пользователями конкретного шлагбаума, выдача доступов на любой срок.
+3.  **User**: Может открывать разрешенные шлагбаумы и создавать гостевые доступы на 24 часа.
+4.  **Guest**: Может только открывать шлагбаум. Не может создавать гостевые доступы.
+
+## Разработка
+
+Проект использует `gosip` для работы с протоколом SIP и `telegram-bot-api` для взаимодействия с пользователем. Конфигурация хранится в TOML и обновляется атомарно (запись во временный файл + rename), что исключает повреждение данных при сбоях.
+
